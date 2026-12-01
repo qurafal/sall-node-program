@@ -2,6 +2,7 @@ data/config.json
 .kilo/
 __pycache__/
 .vscode/
+.venv/
 
 data/config_example/
 ENVIRONMENT_ISSUES.txt

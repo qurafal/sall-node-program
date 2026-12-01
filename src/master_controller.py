@@ -106,11 +106,14 @@ class MasterController:
         self._update_lamp_color(stream_id, color_map.get(color_value, "RED"))
 
     def _update_lamp_colors_auto_transition(self, outgoing: set, targets: list, y_sec: int):
-        now = time.time()
+        target_set = set(targets)
         for sid in outgoing:
             self._update_lamp_color(sid, "YELLOW")
-        for sid in targets:
+        for sid in target_set:
             self._update_lamp_color(sid, "GREEN")
+        for sid in range(8):
+            if sid not in outgoing and sid not in target_set:
+                self._update_lamp_color(sid, "RED")
 
     @property
     def serial_connected(self):
@@ -495,6 +498,9 @@ class MasterController:
         self.stream_expires.clear()
         self.active_set = []
         self._prev_active_before_transition = []
+        # All streams RED on phase reset
+        for sid in range(8):
+            self._update_lamp_color(sid, "RED")
 
     def _min_green_elapsed(self) -> bool:
         try:
@@ -733,14 +739,15 @@ class MasterController:
                             except Exception as e:
                                 print(f"[MASTER][ERR] RESYNC: {e}")
 
-                # Heartbeat keepalive for all states
-                if now - self._last_heartbeat >= 1.0:
-                    try:
-                        self._send(Command.CMD_HEARTBEAT, clear_rx=False)
-                    except Exception:
-                        self._enter(MasterState.FAULT)
-                        continue
-                    self._last_heartbeat = now
+                # Heartbeat keepalive (skip until serial is connected and out of init/fault)
+                if self.serial is not None and self.state not in (MasterState.INIT_CLOUD, MasterState.INIT_HARDWARE, MasterState.FAULT):
+                    if now - self._last_heartbeat >= 1.0:
+                        try:
+                            self._send(Command.CMD_HEARTBEAT, clear_rx=False)
+                        except Exception:
+                            self._enter(MasterState.FAULT)
+                            continue
+                        self._last_heartbeat = now
 
                 if self.state == MasterState.INIT_CLOUD:
                     self.load_cloud_config()
@@ -765,7 +772,10 @@ class MasterController:
                     if isinstance(fb, list):
                         for phase in fb:
                             try:
-                                mask = int(phase.get("mask", 0)) & 0xFF
+                                if "mask" not in phase and "active_streams" in phase:
+                                    mask = sum(1 << int(s) for s in phase.get("active_streams", [])) & 0xFF
+                                else:
+                                    mask = int(phase.get("mask", 0)) & 0xFF
                                 dur = int(phase.get("duration_s", 0)) & 0xFF
                                 payload.append(mask)
                                 payload.append(dur)
@@ -864,6 +874,8 @@ class MasterController:
                     if outgoing:
                         print(f"[MASTER][TRANSITION] Fase 1/2 - RED untuk {[f'S{s}' for s in sorted(outgoing)]} "
                               f"(clearance y+r={y_sec + r_sec}s)")
+                        # Yellow phase: outgoing YELLOW, continuing/targets GREEN, others RED
+                        self._update_lamp_colors_auto_transition(outgoing, new_set, y_sec)
                         for sid in sorted(outgoing):
                             try:
                                 self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))  # RED
@@ -905,6 +917,9 @@ class MasterController:
                             if self.state != MasterState.STREAM_TRANSITION:
                                 continue
                             print(f"[MASTER][TRANSITION] Clearance {clearance}s selesai (heartbeat terkirim={beats})")
+                            # All-red clearance: all streams RED
+                            for sid in range(8):
+                                self._update_lamp_color(sid, "RED")
 
                     already_green = [s for s in new_set if s in self.green_streams]
                     targets = [s for s in new_set if s not in self.green_streams]
@@ -940,6 +955,10 @@ class MasterController:
                     self.active_set = [s for s in new_set if s in self.green_streams]
                     if not self.active_set:
                         print("[MASTER][TRANSITION] Tidak ada stream yang berhasil di-GREEN-kan")
+                    # Active flow: active_set GREEN, all others RED
+                    active_now = set(self.active_set)
+                    for sid in range(8):
+                        self._update_lamp_color(sid, "GREEN" if sid in active_now else "RED")
                     self._enter(MasterState.ACTIVE_FLOW)
                     self._last_heartbeat = time.time()
                     self._last_re_evaluate = time.time()
@@ -955,6 +974,9 @@ class MasterController:
                         if cmd == Command.ACK_CLEARED:
                             self.green_streams.clear()
                             self.stream_expires.clear()
+                            # All streams RED after clearance
+                            for sid in range(8):
+                                self._update_lamp_color(sid, "RED")
                             self._prev_active_before_transition = []
                             if self.next_active_set:
                                 self.active_set = list(self.next_active_set)
