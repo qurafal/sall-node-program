@@ -118,11 +118,9 @@ def create_app(config_mgr, controller=None):
 
         if not errors:
             config = getattr(config_mgr, "config", {}) or {}
-            streams_cfg = config.get("streams", [])
-            n = len(streams_cfg) if isinstance(streams_cfg, list) else 0
             for s in streams:
-                if not (0 <= s < n):
-                    errors.append(f"Stream ID {s} di luar rentang aktif (0-{max(n - 1, 0)}).")
+                if not (0 <= s <= 7):
+                    errors.append(f"Stream ID {s} di luar rentang 0..7.")
                     break
 
         if not errors:

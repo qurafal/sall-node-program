@@ -17,7 +17,7 @@ REQUIRED_KEYS = [
 
 MAX_CYCLE_STEPS = 8
 NUM_STREAMS = 8
-OPTIONAL_ROOT_KEYS = {"_ui_meta", "streams", "fallback_sequence", "baud_rate", "web_host", "web_port", "r_sec", "red_sec", "y_sec", "yellow_sec"}
+OPTIONAL_ROOT_KEYS = {"_ui_meta", "fallback_sequence", "baud_rate", "web_host", "web_port", "r_sec", "red_sec", "y_sec", "yellow_sec"}
 
 # Nilai durasi dikirim 1 byte (0..255) ke slave. Simpan peringatan yang sudah
 # pernah dicetak supaya tidak spam log setiap kali properti diakses.
@@ -55,7 +55,7 @@ DEFAULT_RE_EVALUATE_INTERVAL_SEC = 10
 
 def _parse_lanes(lanes, errors) -> tuple:
     """
-    Parse lanes format: list of [stream_id1, stream_id2, ...]
+    Parse lanes format: list of {"streams": [stream_id...], "lane_count": N}.
     Stream IDs are 0-indexed to match conflict_matrix (8x8 tetap kanonik).
     Jumlah lane group (port aktif) yang divalidasi: 1..NUM_STREAMS.
     Returns (lane_id_to_count: dict[int, int], lanes_info: list)
@@ -63,7 +63,7 @@ def _parse_lanes(lanes, errors) -> tuple:
     if lanes is None:
         return {}, []
     if not isinstance(lanes, list):
-        errors.append("CRITICAL ERROR: 'lanes' harus berupa daftar [[stream_id...], ...]!")
+        errors.append("CRITICAL ERROR: 'lanes' harus berupa daftar [{'streams': [...], 'lane_count': N}, ...]!")
         return {}, []
     if not (1 <= len(lanes) <= NUM_STREAMS):
         errors.append(f"CRITICAL ERROR: 'lanes' harus memiliki 1..{NUM_STREAMS} entri (port aktif)!")
@@ -74,27 +74,30 @@ def _parse_lanes(lanes, errors) -> tuple:
     seen_streams = set()
 
     for idx, entry in enumerate(lanes):
-        if isinstance(entry, bool):
+        entry_prefix = f"entri lanes #{idx + 1}"
+        if isinstance(entry, bool) or not isinstance(entry, dict):
             errors.append(
-                f"CRITICAL ERROR: Entri #{idx + 1} di 'lanes' tidak valid: {entry!r}")
-            continue
-        if not isinstance(entry, list):
-            errors.append(
-                f"CRITICAL ERROR: Entri #{idx + 1} di 'lanes' harus berupa daftar [stream_id...]!")
-            continue
-        if len(entry) < 1:
-            errors.append(
-                f"CRITICAL ERROR: Entri #{idx + 1} di 'lanes' tidak boleh kosong.")
+                f"CRITICAL ERROR: {entry_prefix} tidak valid: {entry!r} (harus objek {{'streams': [...], 'lane_count': N}})")
             continue
 
-        count = 1
-        stream_ids = entry
+        raw_streams = entry.get("streams")
+        if raw_streams is None or not isinstance(raw_streams, list) or len(raw_streams) < 1:
+            errors.append(
+                f"CRITICAL ERROR: {entry_prefix} 'streams' harus berupa daftar Stream ID yang tidak kosong.")
+            continue
+
+        raw_lane_count = entry.get("lane_count")
+        if isinstance(raw_lane_count, bool) or not isinstance(raw_lane_count, int) or raw_lane_count < 1:
+            errors.append(
+                f"CRITICAL ERROR: {entry_prefix} 'lane_count' harus integer >= 1!")
+            continue
+
         valid_stream_ids = []
         entry_ok = True
-        for sid in stream_ids:
+        for sid in raw_streams:
             if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid < NUM_STREAMS):
                 errors.append(
-                    f"CRITICAL ERROR: Stream ID '{sid}' tidak valid di entri lanes #{idx + 1}! Hanya 0-{NUM_STREAMS - 1} yang diperbolehkan.")
+                    f"CRITICAL ERROR: Stream ID '{sid}' tidak valid di {entry_prefix}! Hanya 0-{NUM_STREAMS - 1} yang diperbolehkan.")
                 entry_ok = False
                 continue
             if sid in seen_streams:
@@ -103,14 +106,15 @@ def _parse_lanes(lanes, errors) -> tuple:
                 entry_ok = False
                 continue
             seen_streams.add(sid)
-            lane_id_to_count[sid] = count
+            lane_id_to_count[sid] = raw_lane_count
             valid_stream_ids.append(sid)
 
         if not entry_ok:
             continue
 
         lanes_info.append({
-            "stream_ids": list(valid_stream_ids)
+            "streams": list(valid_stream_ids),
+            "lane_count": raw_lane_count,
         })
 
     return lane_id_to_count, lanes_info
@@ -246,7 +250,7 @@ def _validate_lanes_vs_conflict_matrix_strict(lanes_info, conflict_matrix, error
         return
     try:
         for entry in lanes_info:
-            stream_ids = entry.get("stream_ids", [])
+            stream_ids = entry.get("streams", [])
             if len(stream_ids) >= 2:
                 for i in range(len(stream_ids)):
                     for j in range(i + 1, len(stream_ids)):
@@ -388,22 +392,6 @@ def _validate_and_parse(raw: dict, strict_save: bool = False) -> tuple:
 
     normalized_fallback = _normalize_fallback_phases(raw.get("fallback_sequence"), cm if cm_ok else None, errors)
 
-    # streams sanity if present (port aktif 1..8; conflict_matrix tetap 8x8)
-    streams = raw.get("streams")
-    if streams is not None:
-        if not isinstance(streams, list):
-            errors.append("CRITICAL ERROR: 'streams' harus berupa list!")
-        elif not (1 <= len(streams) <= NUM_STREAMS):
-            errors.append(f"CRITICAL ERROR: 'streams' harus memiliki 1..{NUM_STREAMS} entri (port aktif)!")
-        else:
-            for idx, item in enumerate(streams):
-                if not isinstance(item, dict):
-                    errors.append(f"CRITICAL ERROR: streams[{idx}] harus berupa objek!")
-                    continue
-                lc = item.get("lane_count", 1)
-                if isinstance(lc, bool) or not isinstance(lc, int) or lc <= 0:
-                    errors.append(f"CRITICAL ERROR: streams[{idx}].lane_count harus integer > 0!")
-
     # stash computed r for in-memory convenience if valid
     if r_computed is not None and not any("r_sec hasil kalkulasi" in e for e in errors):
         raw["_r_sec_computed"] = r_computed
@@ -459,8 +447,8 @@ class ConfigManager:
 
     def get_config_snapshot(self) -> dict:
         with self._lock:
-            # return deep-ish copy safe for JSON (preserve optional root keys like _ui_meta)
-            return json.loads(json.dumps({k: v for k, v in self.config.items() if k != "_r_sec_computed"}))
+            # return deep-ish copy safe for JSON (preserve optional root keys like _ui_meta; strip legacy 'streams')
+            return json.loads(json.dumps({k: v for k, v in self.config.items() if k not in ("_r_sec_computed", "streams")}))
 
     def get_default_config(self) -> dict:
         try:
@@ -667,7 +655,7 @@ class ConfigManager:
     @property
     def lanes_info(self) -> list:
         with self._lock:
-            return [dict(entry, stream_ids=list(entry.get("stream_ids", []))) for entry in self._lanes_info]
+            return [dict(entry, streams=list(entry.get("streams", []))) for entry in self._lanes_info]
 
     @property
     def lanes(self) -> dict:
@@ -678,7 +666,7 @@ class ConfigManager:
         # runtime warning helper (non-mutating)
         errors = []
         with self._lock:
-            lanes_info = [dict(e, stream_ids=list(e.get("stream_ids", []))) for e in self._lanes_info]
+            lanes_info = [dict(e, streams=list(e.get("streams", []))) for e in self._lanes_info]
         _validate_lanes_vs_conflict_matrix_strict(lanes_info, conflict_matrix, errors)
         if errors:
             for err in errors:

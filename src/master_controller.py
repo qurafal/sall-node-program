@@ -30,7 +30,9 @@ class MasterController:
         self.state = MasterState.INIT_CLOUD
         self._running = True
         self._lock = threading.Lock()
-        self.streams = {}  # stream_id (0-7) -> info
+        self.streams = {}  # stream_id (0-7) -> info, keyed by Physical sid
+        self.active_streams = set()  # Stream IDs present across config["lanes"]
+        self.stream_lane_count = {}  # sid -> lane_count dari config["lanes"]
         self.conflict_matrix = [[0] * 8 for _ in range(8)]  # 8x8
         self.active_set = []
         self.min_green = getattr(config_mgr, "min_green", 10)
@@ -65,6 +67,9 @@ class MasterController:
         # Next-active-set override (thread-safe via self._lock):
         # {"streams": list[int], "duration_sec": int|None, "immediate": bool}
         self._forced_next_set: dict | None = None
+
+        # Seed per-stream state from config["lanes"]
+        self._refresh_streams_from_config()
 
         # --- Manual / Preemption / Test Lamps state ---
         self._requested_mode: str | None = None  # "AUTO" or "MANUAL"
@@ -144,6 +149,47 @@ class MasterController:
         except Exception:
             pass
 
+    def _refresh_streams_from_config(self):
+        """Bangun active_streams & stream_lane_count dari config["lanes"], lalu seed self.streams per sid.
+
+        self.streams tetap dict[int, dict] keyed by Physical sid (0..7) — tidak pernah dikompak
+        menjadi list, sehingga ID non-contig tetap aman dari IndexError.
+        """
+        active = set()
+        lane_count_map = {}
+        try:
+            lanes_info = self.config.lanes_info or []
+        except Exception:
+            lanes_info = []
+        for entry in lanes_info:
+            try:
+                lc = int(entry.get("lane_count", 1))
+            except Exception:
+                lc = 1
+            if lc < 1:
+                lc = 1
+            for sid_raw in entry.get("streams", []):
+                try:
+                    sid = int(sid_raw)
+                except Exception:
+                    continue
+                if 0 <= sid <= 7:
+                    active.add(sid)
+                    lane_count_map[sid] = lc
+        self.active_streams = active
+        self.stream_lane_count = lane_count_map
+        # Seed self.streams keyed by sid, mempertahankan queue/green_time/max_wait dari entry lama
+        new_streams = {}
+        for sid in active:
+            prev = self.streams.get(sid, {})
+            new_streams[sid] = {
+                "queue": prev.get("queue", 0),
+                "lane_count": lane_count_map.get(sid, 1),
+                "max_wait": prev.get("max_wait", 0),
+                "green_time": prev.get("green_time"),
+            }
+        self.streams = new_streams
+
     def _send_heartbeat_keepalive(self):
         try:
             self._send(Command.CMD_HEARTBEAT, clear_rx=False)
@@ -213,6 +259,7 @@ class MasterController:
             return
 
         self._refresh_runtime_from_config()
+        self._refresh_streams_from_config()
         self._reset_phase_state()
         self._lookahead_computed = False
         if self.yolo_worker is not None and hasattr(self.yolo_worker, "refresh_config"):
@@ -237,8 +284,7 @@ class MasterController:
             cfg = {}
 
         streams_raw = cfg.get("streams", {}) if isinstance(cfg, dict) else {}
-        streams_norm = {}
-        stream_list_ordered = []
+        cloud_by_sid = {}
         try:
             if isinstance(streams_raw, list):
                 stream_list_ordered = streams_raw
@@ -266,15 +312,29 @@ class MasterController:
 
         for idx, item in enumerate(stream_list_ordered[:8]):
             if isinstance(item, dict):
-                streams_norm[idx] = {
+                cloud_by_sid[idx] = {
                     "queue": int(item.get("queue", 0)),
-                    "lane_count": int(item.get("lane_count", 1)) if int(item.get("lane_count", 1)) > 0 else 1,
                     "max_wait": float(item.get("max_wait", item.get("max_wait_time", 0))),
                 }
-            else:
-                streams_norm[idx] = {"queue": 0, "lane_count": 1, "max_wait": 0.0}
 
-        self.streams = streams_norm
+        # Pastikan seed dari config["lanes"] sudah ada (lane_count dari config menang)
+        if not self.stream_lane_count:
+            self._refresh_streams_from_config()
+        # Overlay cloud queue/max_wait pada stream aktif; jangan tambahkan sid non-aktif sebagai aktif
+        for sid in list(self.streams.keys()):
+            cloud = cloud_by_sid.get(sid)
+            if cloud:
+                s = self.streams[sid]
+                s["queue"] = cloud.get("queue", s.get("queue", 0))
+                s["max_wait"] = cloud.get("max_wait", s.get("max_wait", 0))
+        self.streams = {
+            sid: dict(self.streams.get(sid, {
+                "queue": 0,
+                "lane_count": self.stream_lane_count.get(sid, 1),
+                "max_wait": 0,
+                "green_time": None,
+            })) for sid in self.active_streams
+        }
 
         cm_raw = cfg.get("conflict_matrix", {}) if isinstance(cfg, dict) else {}
         matrix = [[0] * 8 for _ in range(8)]
@@ -359,7 +419,7 @@ class MasterController:
         if stream_id not in self.streams:
             return 0.0
         s = self.streams[stream_id]
-        lane_count = max(1, s.get("lane_count", 1))
+        lane_count = max(1, self.stream_lane_count.get(stream_id, s.get("lane_count", 1)))
         queue = s.get("queue", 0)
         max_wait = s.get("max_wait", 0)
         return (queue / lane_count * 1.0) + (max_wait * 0.5)
@@ -388,7 +448,7 @@ class MasterController:
             pcu = (counts.get("car", 0) * 1.0
                    + counts.get("motorcycle", 0) * 0.3
                    + counts.get("truck", 0) * 2.5)
-            lane_count = max(1, s.get("lane_count", 1))
+            lane_count = max(1, self.stream_lane_count.get(sid, s.get("lane_count", 1)))
             s["queue"] = pcu
             green_t = (pcu / lane_count) * headway
             s["green_time"] = max(min_g, min(min_g + max_extra, green_t))
@@ -1281,7 +1341,7 @@ class MasterController:
                     "id": sid,
                     "label": f"S{sid}",
                     "color": self._lamp_colors.get(sid, "RED"),
-                    "lane_count": s.get("lane_count", 1),
+                    "lane_count": self.stream_lane_count.get(sid, 0),
                     "queue": s.get("queue", 0),
                 })
             

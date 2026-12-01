@@ -44,7 +44,7 @@ class YoLoWorker:
         seen = []
         if lanes_info:
             for entry in lanes_info:
-                for sid in entry.get("stream_ids", []):
+                for sid in entry.get("streams", []):
                     if sid not in seen:
                         seen.append(sid)
         if not seen:

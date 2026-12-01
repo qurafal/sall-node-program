@@ -7,48 +7,10 @@
     "saturation_headway_sec": 2.1,
     "re_evaluate_interval_sec": 10,
     "lanes": [
-        [
-            0,
-            1
-        ],
-        [
-            2,
-            3
-        ],
-        [
-            4,
-            5
-        ],
-        [
-            6,
-            7
-        ]
-    ],
-    "streams": [
-        {
-            "lane_count": 2
-        },
-        {
-            "lane_count": 2
-        },
-        {
-            "lane_count": 2
-        },
-        {
-            "lane_count": 2
-        },
-        {
-            "lane_count": 2
-        },
-        {
-            "lane_count": 2
-        },
-        {
-            "lane_count": 2
-        },
-        {
-            "lane_count": 2
-        }
+        {"streams": [0, 1], "lane_count": 2},
+        {"streams": [2, 3], "lane_count": 2},
+        {"streams": [4, 5], "lane_count": 2},
+        {"streams": [6, 7], "lane_count": 2}
     ],
     "conflict_matrix": [
         [
