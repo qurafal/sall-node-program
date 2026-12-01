@@ -1,6 +1,8 @@
 import json
 import os
 import math
+import threading
+import tempfile
 
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), '../data/config.json')
 EXAMPLE_CONFIG_FILE = os.path.join(os.path.dirname(__file__), '../data/config_example.json')
@@ -9,10 +11,13 @@ REQUIRED_KEYS = [
     "min_green", "max_extra_green",
     "conflict_zone_meter", "vehicle_speed_kmh", "lanes",
     "serial_port",
-    "saturation_headway_sec", "re_evaluate_interval_sec", "yolo_poll_interval_sec"
+    "saturation_headway_sec", "re_evaluate_interval_sec", "yolo_poll_interval_sec",
+    "conflict_matrix",
 ]
 
 MAX_CYCLE_STEPS = 8
+NUM_STREAMS = 8
+OPTIONAL_ROOT_KEYS = {"_ui_meta", "streams", "fallback_sequence", "baud_rate", "web_host", "web_port", "r_sec", "red_sec", "y_sec", "yellow_sec"}
 
 # Nilai durasi dikirim 1 byte (0..255) ke slave. Simpan peringatan yang sudah
 # pernah dicetak supaya tidak spam log setiap kali properti diakses.
@@ -39,28 +44,29 @@ def _clamp_u8(value, name: str) -> int:
         return 255
     return v
 
+
 # EFSM/cloud config defaults
 DEFAULT_INACTIVE_QUEUE_THRESHOLD = 5
 DEFAULT_STARVATION_TOLERANCE = 30
 DEFAULT_FALLBACK_SEQUENCE = []
 DEFAULT_SATURATION_HEADWAY_SEC = 2.1
-DEFAULT_FALLBACK_SEQUENCE = []
 DEFAULT_RE_EVALUATE_INTERVAL_SEC = 10
 
 
 def _parse_lanes(lanes, errors) -> tuple:
     """
-    Parse lanes format: list of [count, stream_id1, stream_id2, ...]
-    Stream IDs are 0-indexed to match conflict_matrix.
+    Parse lanes format: list of [stream_id1, stream_id2, ...]
+    Stream IDs are 0-indexed to match conflict_matrix (8x8 tetap kanonik).
+    Jumlah lane group (port aktif) yang divalidasi: 1..NUM_STREAMS.
     Returns (lane_id_to_count: dict[int, int], lanes_info: list)
     """
     if lanes is None:
         return {}, []
     if not isinstance(lanes, list):
-        errors.append("CRITICAL ERROR: 'lanes' harus berupa daftar [[count, stream_id...], ...]!")
+        errors.append("CRITICAL ERROR: 'lanes' harus berupa daftar [[stream_id...], ...]!")
         return {}, []
-    if not lanes:
-        errors.append("CRITICAL ERROR: 'lanes' tidak boleh kosong!")
+    if not (1 <= len(lanes) <= NUM_STREAMS):
+        errors.append(f"CRITICAL ERROR: 'lanes' harus memiliki 1..{NUM_STREAMS} entri (port aktif)!")
         return {}, []
 
     lane_id_to_count = {}
@@ -74,7 +80,7 @@ def _parse_lanes(lanes, errors) -> tuple:
             continue
         if not isinstance(entry, list):
             errors.append(
-                f"CRITICAL ERROR: Entri #{idx + 1} di 'lanes' harus berupa daftar [count, stream_id...]!")
+                f"CRITICAL ERROR: Entri #{idx + 1} di 'lanes' harus berupa daftar [stream_id...]!")
             continue
         if len(entry) < 1:
             errors.append(
@@ -83,22 +89,24 @@ def _parse_lanes(lanes, errors) -> tuple:
 
         count = 1
         stream_ids = entry
-
         valid_stream_ids = []
+        entry_ok = True
         for sid in stream_ids:
-            if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid <= 7):
+            if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid < NUM_STREAMS):
                 errors.append(
-                    f"CRITICAL ERROR: Stream ID '{sid}' tidak valid di entri #{idx + 1}! Hanya 0-7 yang diperbolehkan (0-indexed).")
+                    f"CRITICAL ERROR: Stream ID '{sid}' tidak valid di entri lanes #{idx + 1}! Hanya 0-{NUM_STREAMS - 1} yang diperbolehkan.")
+                entry_ok = False
                 continue
             if sid in seen_streams:
                 errors.append(
                     f"CRITICAL ERROR: Duplikat stream ID {sid} di 'lanes'!")
+                entry_ok = False
                 continue
             seen_streams.add(sid)
             lane_id_to_count[sid] = count
             valid_stream_ids.append(sid)
 
-        if len(stream_ids) != len(valid_stream_ids):
+        if not entry_ok:
             continue
 
         lanes_info.append({
@@ -108,15 +116,160 @@ def _parse_lanes(lanes, errors) -> tuple:
     return lane_id_to_count, lanes_info
 
 
-def _validate_and_parse(raw: dict) -> tuple:
+def _normalize_fallback_phases(raw_fb, conflict_matrix, errors):
+    """Normalisasi & validasi fallback_sequence.
+    Mengembalikan list [{'mask': int, 'duration_s': int}, ...] atau None jika error fatal.
+    """
+    if raw_fb is None:
+        return []
+    if not isinstance(raw_fb, list):
+        errors.append("CRITICAL ERROR: 'fallback_sequence' harus berupa list.")
+        return []
+
+    phases = []
+    for idx, entry in enumerate(raw_fb):
+        mask = 0
+        dur = 0
+        active_ids = []
+        try:
+            if isinstance(entry, dict):
+                if "mask" in entry:
+                    mval = entry["mask"]
+                    if isinstance(mval, bool) or not isinstance(mval, int):
+                        errors.append(f"CRITICAL ERROR: Fallback phase #{idx} 'mask' harus integer.")
+                        continue
+                    mask = mval
+                    for b in range(NUM_STREAMS):
+                        if mask & (1 << b):
+                            active_ids.append(b)
+                else:
+                    active = entry.get("active_streams", entry.get("streams", []))
+                    if active is None:
+                        active = []
+                    if not isinstance(active, (list, tuple, set)):
+                        errors.append(f"CRITICAL ERROR: Fallback phase #{idx} 'active_streams/streams' harus list.")
+                        continue
+                    for sid in active:
+                        if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid < NUM_STREAMS):
+                            errors.append(f"CRITICAL ERROR: Fallback phase #{idx} stream ID '{sid}' tidak valid (0-{NUM_STREAMS - 1}).")
+                            continue
+                        if sid in active_ids:
+                            errors.append(f"CRITICAL ERROR: Fallback phase #{idx} duplikat stream ID {sid}.")
+                            continue
+                        active_ids.append(sid)
+                        mask |= (1 << sid)
+                dur_raw = entry.get("duration_s", entry.get("duration", 0))
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                first = entry[0]
+                dur_raw = entry[1]
+                if isinstance(first, bool):
+                    errors.append(f"CRITICAL ERROR: Fallback phase #{idx} mask/streams tidak valid.")
+                    continue
+                elif isinstance(first, int):
+                    mask = first
+                    for b in range(NUM_STREAMS):
+                        if mask & (1 << b):
+                            active_ids.append(b)
+                elif isinstance(first, (list, tuple, set)):
+                    for sid in first:
+                        if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid < NUM_STREAMS):
+                            errors.append(f"CRITICAL ERROR: Fallback phase #{idx} stream ID '{sid}' tidak valid (0-{NUM_STREAMS - 1}).")
+                            continue
+                        if sid in active_ids:
+                            errors.append(f"CRITICAL ERROR: Fallback phase #{idx} duplikat stream ID {sid}.")
+                            continue
+                        active_ids.append(sid)
+                        mask |= (1 << sid)
+                else:
+                    errors.append(f"CRITICAL ERROR: Fallback phase #{idx} format tidak dikenali.")
+                    continue
+            else:
+                errors.append(f"CRITICAL ERROR: Fallback phase #{idx} format tidak valid.")
+                continue
+
+            if isinstance(dur_raw, bool) or not isinstance(dur_raw, (int, float)):
+                errors.append(f"CRITICAL ERROR: Fallback phase #{idx} duration tidak valid.")
+                continue
+            dur = int(dur_raw)
+            if dur < 0 or dur > 255:
+                errors.append(f"CRITICAL ERROR: Fallback phase #{idx} duration {dur} di luar rentang 0-255.")
+                continue
+            if mask < 0 or mask > 0xFF:
+                errors.append(f"CRITICAL ERROR: Fallback phase #{idx} mask {mask} di luar rentang 0-255.")
+                continue
+
+            # conflict check within phase
+            if isinstance(conflict_matrix, list) and len(conflict_matrix) == NUM_STREAMS:
+                for i in range(len(active_ids)):
+                    for j in range(i + 1, len(active_ids)):
+                        s1 = active_ids[i]
+                        s2 = active_ids[j]
+                        try:
+                            if conflict_matrix[s1][s2] == 1 or conflict_matrix[s2][s1] == 1:
+                                errors.append(f"CRITICAL ERROR: Fallback sequence phase {idx} memiliki stream aktif konflik {s1} dan {s2}!")
+                        except Exception:
+                            pass
+
+            phases.append({"mask": mask & 0xFF, "duration_s": dur})
+        except Exception as e:
+            errors.append(f"CRITICAL ERROR: Fallback phase #{idx} gagal diproses: {e}")
+            continue
+
+    return phases
+
+
+def _validate_conflict_matrix(cm, errors):
+    if cm is None:
+        errors.append("CRITICAL ERROR: 'conflict_matrix' wajib ada!")
+        return False
+    if not isinstance(cm, list) or len(cm) != NUM_STREAMS:
+        errors.append(f"CRITICAL ERROR: 'conflict_matrix' harus list {NUM_STREAMS}x{NUM_STREAMS}!")
+        return False
+    ok = True
+    for i, row in enumerate(cm):
+        if not isinstance(row, list) or len(row) != NUM_STREAMS:
+            errors.append(f"CRITICAL ERROR: conflict_matrix baris {i} harus list panjang {NUM_STREAMS}!")
+            ok = False
+            continue
+        for j, val in enumerate(row):
+            if isinstance(val, bool):
+                continue
+            if not isinstance(val, int) or val not in (0, 1):
+                errors.append(f"CRITICAL ERROR: conflict_matrix[{i}][{j}] harus 0/1!")
+                ok = False
+    return ok
+
+
+def _validate_lanes_vs_conflict_matrix_strict(lanes_info, conflict_matrix, errors):
+    """Cross-check lanes array against conflict_matrix to catch deadlocks. Strict (no mutation)."""
+    if not lanes_info or not conflict_matrix:
+        return
+    try:
+        for entry in lanes_info:
+            stream_ids = entry.get("stream_ids", [])
+            if len(stream_ids) >= 2:
+                for i in range(len(stream_ids)):
+                    for j in range(i + 1, len(stream_ids)):
+                        s1 = stream_ids[i]
+                        s2 = stream_ids[j]
+                        if 0 <= s1 < NUM_STREAMS and 0 <= s2 < NUM_STREAMS:
+                            if conflict_matrix[s1][s2] == 1 or conflict_matrix[s2][s1] == 1:
+                                errors.append(
+                                    f"CRITICAL ERROR: Deadlock - stream {s1} dan {s2} berbagi lane fisik tetapi konflik di conflict_matrix!")
+    except Exception:
+        pass
+
+
+def _validate_and_parse(raw: dict, strict_save: bool = False) -> tuple:
     """Validasi + parsing tanpa melempar exception.
 
-    Mengembalikan (errors, lane_id_to_count, lanes_info).
+    Mengembalikan (errors, lane_id_to_count, lanes_info, normalized_fallback).
+    strict_save=True memberlakukan aturan rentang byte dan validasi fallback/matrix penuh.
     """
     errors = []
     if not isinstance(raw, dict):
         errors.append("CRITICAL ERROR: Konfigurasi harus berupa objek JSON!")
-        return errors, {}, []
+        return errors, {}, [], []
 
     for key in REQUIRED_KEYS:
         if key not in raw:
@@ -128,6 +281,8 @@ def _validate_and_parse(raw: dict) -> tuple:
     for key in int_fields:
         if key in raw:
             try:
+                if isinstance(raw[key], bool):
+                    raise ValueError("bool")
                 val = int(raw[key])
                 if key == "baud_rate" and val <= 0:
                     errors.append(f"CRITICAL ERROR: '{key}' harus > 0!")
@@ -136,14 +291,21 @@ def _validate_and_parse(raw: dict) -> tuple:
             except Exception:
                 errors.append(f"CRITICAL ERROR: '{key}' harus berupa angka bulat!")
 
-    # Validate yellow forms exist (only y_sec/yellow_sec)
+    # Validate yellow
     has_yellow = False
+    y_val = None
     for k in ["y_sec", "yellow_sec"]:
         if k in raw:
             try:
+                if isinstance(raw[k], bool):
+                    raise ValueError("bool")
                 v = int(raw[k])
                 if v < 0:
                     errors.append(f"CRITICAL ERROR: '{k}' tidak boleh negatif!")
+                elif v > 255:
+                    errors.append(f"CRITICAL ERROR: '{k}'={v} di luar rentang 0-255!")
+                else:
+                    y_val = v
                 has_yellow = True
                 break
             except Exception:
@@ -153,23 +315,28 @@ def _validate_and_parse(raw: dict) -> tuple:
     if not has_yellow:
         errors.append("CRITICAL ERROR: Konfigurasi harus menyertakan durasi kuning (y_sec/yellow_sec)!")
 
-    # Derive r_sec from conflict_zone_meter and vehicle_speed_kmh (fault intolerant, no default)
+    # Derive r_sec from conflict_zone_meter and vehicle_speed_kmh (fault intolerant)
+    r_computed = None
     try:
         czm = raw.get("conflict_zone_meter")
         vsm = raw.get("vehicle_speed_kmh")
         if czm is None or vsm is None:
             errors.append("CRITICAL ERROR: 'conflict_zone_meter' dan 'vehicle_speed_kmh' diperlukan untuk menghitung r_sec!")
         else:
+            if isinstance(czm, bool) or isinstance(vsm, bool):
+                raise ValueError("bool")
             czm_i = int(czm)
             vsm_i = int(vsm)
             if czm_i < 0 or vsm_i <= 0:
                 errors.append("CRITICAL ERROR: 'conflict_zone_meter' tidak boleh negatif dan 'vehicle_speed_kmh' harus > 0!")
             else:
-                r_sec_calc = math.ceil(czm_i / (vsm_i/3.6)) if vsm_i > 0 else 0
+                r_sec_calc = math.ceil(czm_i / (vsm_i / 3.6))
                 if r_sec_calc < 0:
-                    r_sec_calc = 0
-                # Store computed r_sec in raw for later use
-                raw["_r_sec_computed"] = r_sec_calc
+                    errors.append("CRITICAL ERROR: r_sec hasil kalkulasi negatif!")
+                elif r_sec_calc > 255:
+                    errors.append(f"CRITICAL ERROR: r_sec hasil kalkulasi ({r_sec_calc}) di luar rentang 0-255!")
+                else:
+                    r_computed = r_sec_calc
     except Exception as e:
         errors.append(f"CRITICAL ERROR: Gagal menghitung r_sec dari conflict_zone_meter/vehicle_speed_kmh: {e}")
 
@@ -177,17 +344,21 @@ def _validate_and_parse(raw: dict) -> tuple:
     for k in ["r_sec", "red_sec"]:
         if k in raw:
             try:
+                if isinstance(raw[k], bool):
+                    raise ValueError("bool")
                 v = int(raw[k])
                 if v < 0:
                     errors.append(f"CRITICAL ERROR: '{k}' tidak boleh negatif!")
+                elif v > 255:
+                    errors.append(f"CRITICAL ERROR: '{k}'={v} di luar rentang 0-255!")
                 has_red = True
                 break
             except Exception:
                 errors.append(f"CRITICAL ERROR: '{k}' harus berupa angka bulat!")
                 has_red = True
                 break
-    if not has_red and "_r_sec_computed" not in raw:
-        errors.append("CRITICAL ERROR: Konfigurasi harus menyertakan durasi merah (r_sec/red_sec) atau memungkinkan perhitungan dari conflict_zone_meter/vehicle_speed_kmh!")
+    if not has_red and r_computed is None:
+        errors.append("CRITICAL ERROR: Konfigurasi harus menyertakan durasi merah valid (r_sec/red_sec) atau kalkulasi r_sec harus berada di rentang 0-255!")
 
     # Validate serial_port
     if "serial_port" in raw:
@@ -199,81 +370,63 @@ def _validate_and_parse(raw: dict) -> tuple:
     for key in ["saturation_headway_sec", "re_evaluate_interval_sec", "yolo_poll_interval_sec"]:
         if key in raw:
             try:
+                if isinstance(raw[key], bool):
+                    raise ValueError("bool")
                 v = float(raw[key])
                 if v <= 0:
                     errors.append(f"CRITICAL ERROR: '{key}' harus > 0!")
             except Exception:
                 errors.append(f"CRITICAL ERROR: '{key}' harus berupa angka!")
 
+    cm = raw.get("conflict_matrix")
+    cm_ok = _validate_conflict_matrix(cm, errors)
+
     lane_id_to_count, lanes_info = _parse_lanes(raw.get("lanes"), errors)
 
-    # Validate fallback sequence against conflict matrix if present
-    try:
-        cm = raw.get("conflict_matrix") or raw.get("conflicts")
-        fb = raw.get("fallback_sequence") or []
-        if isinstance(cm, (list, tuple)) and len(cm) == 8 and isinstance(fb, list):
-            for idx, phase in enumerate(fb):
-                try:
-                    if isinstance(phase, dict):
-                        active = phase.get("active_streams", phase.get("streams", []))
-                    elif isinstance(phase, (list, tuple)) and len(phase) >= 1:
-                        active = phase[0]
-                    else:
-                        continue
-                    if isinstance(active, (list, tuple, set)):
-                        act_list = list(active)
-                        for i in range(len(act_list)):
-                            for j in range(i+1, len(act_list)):
-                                s1 = int(act_list[i]); s2 = int(act_list[j])
-                                if 0 <= s1 < 8 and 0 <= s2 < 8:
-                                    if cm[s1][s2] == 1 or cm[s2][s1] == 1:
-                                        errors.append(f"CRITICAL ERROR: Fallback sequence phase {idx} has conflicting active streams {s1} and {s2}!")
-                except Exception:
+    if cm_ok and lanes_info:
+        _validate_lanes_vs_conflict_matrix_strict(lanes_info, cm, errors)
+
+    normalized_fallback = _normalize_fallback_phases(raw.get("fallback_sequence"), cm if cm_ok else None, errors)
+
+    # streams sanity if present (port aktif 1..8; conflict_matrix tetap 8x8)
+    streams = raw.get("streams")
+    if streams is not None:
+        if not isinstance(streams, list):
+            errors.append("CRITICAL ERROR: 'streams' harus berupa list!")
+        elif not (1 <= len(streams) <= NUM_STREAMS):
+            errors.append(f"CRITICAL ERROR: 'streams' harus memiliki 1..{NUM_STREAMS} entri (port aktif)!")
+        else:
+            for idx, item in enumerate(streams):
+                if not isinstance(item, dict):
+                    errors.append(f"CRITICAL ERROR: streams[{idx}] harus berupa objek!")
                     continue
-    except Exception:
-        pass
+                lc = item.get("lane_count", 1)
+                if isinstance(lc, bool) or not isinstance(lc, int) or lc <= 0:
+                    errors.append(f"CRITICAL ERROR: streams[{idx}].lane_count harus integer > 0!")
 
-    return errors, lane_id_to_count, lanes_info
+    # stash computed r for in-memory convenience if valid
+    if r_computed is not None and not any("r_sec hasil kalkulasi" in e for e in errors):
+        raw["_r_sec_computed"] = r_computed
 
-
-def _validate_lanes_vs_conflict_matrix(lanes_info, conflict_matrix, errors):
-    """Cross-check lanes array against conflict_matrix to catch deadlocks."""
-    if not lanes_info or not conflict_matrix:
-        return
-    try:
-        # Streams in the same lane group share a single physical lane - must not conflict
-        for entry in lanes_info:
-            stream_ids = entry.get("stream_ids", [])
-            if len(stream_ids) >= 2:
-                # These streams share a single physical lane - must not conflict
-                for i in range(len(stream_ids)):
-                    for j in range(i + 1, len(stream_ids)):
-                        s1 = stream_ids[i]
-                        s2 = stream_ids[j]
-                        if 0 <= s1 < 8 and 0 <= s2 < 8:
-                            if conflict_matrix[s1][s2] == 1 or conflict_matrix[s2][s1] == 1:
-                                errors.append(
-                                    f"CRITICAL ERROR: Deadlock - stream {s1} and {s2} share a single physical lane (N==1) but are marked as conflicting in conflict_matrix!")
-                                conflict_matrix[s1][s2] = 0
-                                conflict_matrix[s2][s1] = 0
-            pass
-    except Exception:
-        pass
+    return errors, lane_id_to_count, lanes_info, normalized_fallback
 
 
 class ConfigManager:
-    def __init__(self):
+    def __init__(self, config_path: str = None):
+        self.config_path = config_path or CONFIG_FILE
         self.config = {}
         self._valid = False
         self._errors = []
         self._lane_id_to_count = {}
         self._lanes_info = []
+        self._normalized_fallback = []
         self._last_mtime = None
+        self._lock = threading.RLock()
 
         try:
-            with open(CONFIG_FILE, 'r') as f:
+            with open(self.config_path, 'r', encoding='utf-8') as f:
                 raw = json.load(f)
-            self._last_mtime = os.path.getmtime(CONFIG_FILE)
+            self._last_mtime = os.path.getmtime(self.config_path)
         except FileNotFoundError:
             self._errors = [
                 "CRITICAL ERROR: File config.json tidak ditemukan! "
@@ -283,32 +436,57 @@ class ConfigManager:
             self._errors = [f"CRITICAL ERROR: Gagal membaca konfigurasi: {e}"]
             return
 
-        errors, lane_id_to_count, lanes_info = _validate_and_parse(raw)
+        errors, lane_id_to_count, lanes_info, normalized_fallback = _validate_and_parse(raw)
         self._errors = errors
         if errors:
             return
-        self.config = raw
-        self._lane_id_to_count = lane_id_to_count
-        self._lanes_info = lanes_info
-        self._valid = True
+        with self._lock:
+            self.config = raw
+            self._lane_id_to_count = lane_id_to_count
+            self._lanes_info = lanes_info
+            self._normalized_fallback = normalized_fallback
+            self._valid = True
 
     @property
     def is_valid(self) -> bool:
-        return self._valid
+        with self._lock:
+            return self._valid
 
     @property
     def errors(self) -> list:
-        return list(self._errors)
+        with self._lock:
+            return list(self._errors)
+
+    def get_config_snapshot(self) -> dict:
+        with self._lock:
+            # return deep-ish copy safe for JSON (preserve optional root keys like _ui_meta)
+            return json.loads(json.dumps({k: v for k, v in self.config.items() if k != "_r_sec_computed"}))
+
+    def get_default_config(self) -> dict:
+        try:
+            if self.is_valid:
+                return self.get_config_snapshot()
+        except Exception:
+            pass
+        try:
+            with open(EXAMPLE_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            errors, _, _, _ = _validate_and_parse(json.loads(json.dumps(raw)))
+            if not errors:
+                return {k: v for k, v in raw.items() if k != "_r_sec_computed"}
+        except Exception:
+            pass
+        return {}
 
     def fetch_cloud(self):
         """Fetch configuration from cloud (pluggable). Falls back to local config with EFSM fields."""
         cfg = {}
         try:
-            # Prefer cloud-like keys from config if present
-            if isinstance(self.config, dict):
-                # streams may be under 'streams' or 'cloud_streams'
-                streams = self.config.get("streams") or self.config.get("cloud_streams")
-                conflict_matrix = self.config.get("conflict_matrix") or self.config.get("conflicts")
+            with self._lock:
+                local = dict(self.config)
+            if isinstance(local, dict):
+                streams = local.get("streams") or local.get("cloud_streams")
+                conflict_matrix = local.get("conflict_matrix") or local.get("conflicts")
                 if streams is not None:
                     cfg["streams"] = streams
                 if conflict_matrix is not None:
@@ -316,88 +494,140 @@ class ConfigManager:
                 for k in ["min_green", "max_extra_green", "inactive_queue_threshold", "starvation_tolerance",
                           "yellow_sec", "red_sec", "y_sec", "r_sec",
                           "fallback_sequence", "saturation_headway_sec", "re_evaluate_interval_sec"]:
-                    if k in self.config:
-                        cfg[k] = self.config[k]
-                # derive yellow_sec from y_sec if missing
-                if "yellow_sec" not in cfg and "y_sec" in self.config:
+                    if k in local:
+                        cfg[k] = local[k]
+                if "yellow_sec" not in cfg and "y_sec" in local:
                     try:
-                        cfg["yellow_sec"] = int(self.config["y_sec"])
+                        cfg["yellow_sec"] = int(local["y_sec"])
                     except Exception:
                         pass
         except Exception:
             pass
         return cfg
 
-    def reload_if_changed(self) -> bool:
-        """Muat ulang config.json jika berubah. Mengembalikan True jika valid."""
+    def _load_from_disk(self, force: bool = False) -> bool:
         try:
-            mtime = os.path.getmtime(CONFIG_FILE)
+            mtime = os.path.getmtime(self.config_path)
         except OSError:
             return False
-        if self._last_mtime is not None and mtime <= self._last_mtime:
+        if not force and self._last_mtime is not None and mtime <= self._last_mtime:
             return False
         self._last_mtime = mtime
 
         try:
-            with open(CONFIG_FILE, 'r') as f:
+            with open(self.config_path, 'r', encoding='utf-8') as f:
                 raw = json.load(f)
         except (OSError, json.JSONDecodeError) as e:
-            self._valid = False
-            self._errors = [f"CRITICAL ERROR: Gagal membaca konfigurasi: {e}"]
+            with self._lock:
+                self._valid = False
+                self._errors = [f"CRITICAL ERROR: Gagal membaca konfigurasi: {e}"]
             return False
 
-        errors, lane_id_to_count, lanes_info = _validate_and_parse(raw)
-        self._errors = errors
-        if errors:
-            self._valid = False
-            return False
-
-        self.config = raw
-        self._lane_id_to_count = lane_id_to_count
-        self._lanes_info = lanes_info
-        self._valid = True
+        errors, lane_id_to_count, lanes_info, normalized_fallback = _validate_and_parse(raw)
+        with self._lock:
+            self._errors = errors
+            if errors:
+                self._valid = False
+                return False
+            self.config = raw
+            self._lane_id_to_count = lane_id_to_count
+            self._lanes_info = lanes_info
+            self._normalized_fallback = normalized_fallback
+            self._valid = True
         return True
 
-    def update_config(self, new_data: dict) -> tuple:
-        """Gabungkan perubahan, validasi, baru tulis ke file.
+    def reload_if_changed(self) -> bool:
+        """Muat ulang config.json jika berubah. Mengembalikan True jika valid."""
+        return self._load_from_disk(force=False)
 
-        Mengembalikan (ok: bool, errors: list[str]). Jika tidak valid,
-        tidak ada yang ditulis dan konfigurasi di memori tetap valid.
-        """
+    def reload_from_disk(self) -> bool:
+        """Paksa muat ulang config.json dari disk."""
+        return self._load_from_disk(force=True)
+
+    def _atomic_write(self, data: dict, target_path: str) -> tuple:
         try:
-            with open(CONFIG_FILE, 'r') as f:
-                base = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            base = {}
-        merged = dict(base)
-        merged.update(new_data)
+            abs_target = os.path.abspath(target_path)
+            dir_name = os.path.dirname(abs_target) or "."
+            os.makedirs(dir_name, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix='config.', suffix='.tmp', dir=dir_name)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, indent=4, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, abs_target)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+        except OSError as e:
+            return False, [f"CRITICAL ERROR: Gagal menulis konfigurasi: {e}"]
+        return True, []
 
-        errors, lane_id_to_count, lanes_info = _validate_and_parse(merged)
+    def save_config(self, raw_data: dict, target_path: str = None) -> tuple:
+        """Validasi penuh dan simpan config secara atomik (replace penuh).
+
+        Jika target_path menunjuk ke config kanonik runtime, state in-memory & mtime diperbarui
+        agar reload/hot-reload konsisten.
+        """
+        if not isinstance(raw_data, dict):
+            return False, ["CRITICAL ERROR: Payload konfigurasi harus berupa objek JSON!"]
+
+        effective_target = target_path if target_path not in (None, "") else self.config_path
+        abs_target = os.path.abspath(effective_target)
+
+        # work on a copy to allow computed fields without mutating caller
+        data = json.loads(json.dumps(raw_data))
+        errors, lane_id_to_count, lanes_info, normalized_fallback = _validate_and_parse(data, strict_save=True)
         if errors:
             return False, errors
 
-        try:
-            with open(CONFIG_FILE, 'w') as f:
-                json.dump(merged, f, indent=4)
-        except OSError as e:
-            return False, [f"CRITICAL ERROR: Gagal menulis konfigurasi: {e}"]
+        ok, write_errors = self._atomic_write(raw_data, abs_target)
+        if not ok:
+            return False, write_errors
 
-        self.config = merged
-        self._lane_id_to_count = lane_id_to_count
-        self._lanes_info = lanes_info
-        self._valid = True
-        self._errors = []
-        try:
-            self._last_mtime = os.path.getmtime(CONFIG_FILE)
-        except OSError:
-            pass
+        canonical = os.path.abspath(self.config_path)
+        if abs_target == canonical:
+            try:
+                mtime = os.path.getmtime(canonical)
+            except OSError:
+                mtime = None
+            with self._lock:
+                self.config = data
+                self._lane_id_to_count = lane_id_to_count
+                self._lanes_info = lanes_info
+                self._normalized_fallback = normalized_fallback
+                self._valid = True
+                self._errors = []
+                self._last_mtime = mtime
         return True, []
 
+    def update_config(self, new_data: dict) -> tuple:
+        """Gabungkan perubahan, validasi, baru tulis ke file (kompatibilitas)."""
+        try:
+            with open(self.config_path, 'r', encoding='utf-8') as f:
+                base = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            base = {}
+        if not isinstance(base, dict):
+            base = {}
+        merged = dict(base)
+        if isinstance(new_data, dict):
+            merged.update(new_data)
+        else:
+            return False, ["CRITICAL ERROR: Data update harus berupa objek!"]
+        return self.save_config(merged)
+
     def print_all_config(self):
+        with self._lock:
+            valid = self._valid
+            errors = list(self._errors)
         print("\n=== STATUS KONFIGURASI NODE ===")
-        if not self._valid:
+        if not valid:
             print("Status            : TIDAK VALID — sistem menunggu perbaikan")
-            for err in self._errors:
+            for err in errors:
                 print(f"  - {err}")
             print("===============================\n")
             return
@@ -415,28 +645,41 @@ class ConfigManager:
         print("===============================\n")
 
     @property
-    def min_green(self) -> int: return self.config["min_green"]
+    def min_green(self) -> int:
+        with self._lock:
+            return int(self.config["min_green"])
 
     @property
-    def max_extra_green(self) -> int: return self.config["max_extra_green"]
+    def max_extra_green(self) -> int:
+        with self._lock:
+            return int(self.config["max_extra_green"])
 
     @property
-    def conflict_zone_meter(self) -> int: return int(self.config["conflict_zone_meter"])
+    def conflict_zone_meter(self) -> int:
+        with self._lock:
+            return int(self.config["conflict_zone_meter"])
 
     @property
-    def vehicle_speed_kmh(self) -> int: return int(self.config["vehicle_speed_kmh"])
+    def vehicle_speed_kmh(self) -> int:
+        with self._lock:
+            return int(self.config["vehicle_speed_kmh"])
 
     @property
     def lanes_info(self) -> list:
-        return list(self._lanes_info)
+        with self._lock:
+            return [dict(entry, stream_ids=list(entry.get("stream_ids", []))) for entry in self._lanes_info]
 
     @property
     def lanes(self) -> dict:
-        return self._lane_id_to_count
+        with self._lock:
+            return dict(self._lane_id_to_count)
 
     def validate_lanes_conflicts(self, conflict_matrix):
+        # runtime warning helper (non-mutating)
         errors = []
-        _validate_lanes_vs_conflict_matrix(self._lanes_info, conflict_matrix, errors)
+        with self._lock:
+            lanes_info = [dict(e, stream_ids=list(e.get("stream_ids", []))) for e in self._lanes_info]
+        _validate_lanes_vs_conflict_matrix_strict(lanes_info, conflict_matrix, errors)
         if errors:
             for err in errors:
                 print(f"[CONFIG][WARN] {err}")
@@ -444,104 +687,69 @@ class ConfigManager:
 
     @property
     def starvation_tolerance(self) -> int:
-        return int(self.config["starvation_tolerance"])
+        with self._lock:
+            return int(self.config.get("starvation_tolerance", DEFAULT_STARVATION_TOLERANCE))
 
     @property
     def yellow_sec(self) -> int:
-        if "y_sec" in self.config:
-            v = int(self.config["y_sec"])
-        elif "yellow_sec" in self.config:
-            v = int(self.config["yellow_sec"])
-        else:
-            raise KeyError("yellow duration not found")
+        with self._lock:
+            if "y_sec" in self.config:
+                v = int(self.config["y_sec"])
+            elif "yellow_sec" in self.config:
+                v = int(self.config["yellow_sec"])
+            else:
+                raise KeyError("yellow duration not found")
         return _clamp_u8(v, "yellow_sec")
 
     @property
     def red_sec(self) -> int:
-        if "r_sec" in self.config:
-            v = int(self.config["r_sec"])
-        elif "red_sec" in self.config:
-            v = int(self.config["red_sec"])
-        elif "_r_sec_computed" in self.config:
-            v = int(self.config["_r_sec_computed"])
-        else:
-            # Compute on-the-fly if possible
-            try:
-                czm = int(self.config["conflict_zone_meter"])
-                vsm = int(self.config["vehicle_speed_kmh"])
-                if vsm <= 0:
-                    raise KeyError("vehicle_speed_kmh must be > 0")
-                v = int(math.ceil(czm / (vsm / 3.6)))
-            except Exception:
-                raise KeyError("red duration not found")
+        with self._lock:
+            if "r_sec" in self.config:
+                v = int(self.config["r_sec"])
+            elif "red_sec" in self.config:
+                v = int(self.config["red_sec"])
+            elif "_r_sec_computed" in self.config:
+                v = int(self.config["_r_sec_computed"])
+            else:
+                try:
+                    czm = int(self.config["conflict_zone_meter"])
+                    vsm = int(self.config["vehicle_speed_kmh"])
+                    if vsm <= 0:
+                        raise KeyError("vehicle_speed_kmh must be > 0")
+                    v = int(math.ceil(czm / (vsm / 3.6)))
+                except Exception:
+                    raise KeyError("red duration not found")
         return _clamp_u8(v, "red_sec")
 
     @property
     def fallback_sequence(self) -> list:
-        """Fase fallback yang dinormalisasi: [{'mask': int, 'duration_s': int}, ...].
-
-        Menerima format {'active_streams': [...], 'duration_s': n} (config_example),
-        {'streams': [...], 'duration': n}, {'mask': 0x0F, 'duration_s': n},
-        maupun pasangan [mask, durasi] / [[stream...], durasi].
-        """
-        raw = self.config.get("fallback_sequence")
-        if not isinstance(raw, list):
-            return []
-
-        phases = []
-        for entry in raw:
-            mask = 0
-            dur = 0
-            try:
-                if isinstance(entry, dict):
-                    if "mask" in entry:
-                        mask = int(entry["mask"])
-                    else:
-                        active = entry.get("active_streams", entry.get("streams", []))
-                        if isinstance(active, (list, tuple, set)):
-                            for sid in active:
-                                s = int(sid)
-                                if 0 <= s < 8:
-                                    mask |= (1 << s)
-                    dur = int(entry.get("duration_s", entry.get("duration", 0)))
-                elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                    first = entry[0]
-                    if isinstance(first, bool):
-                        mask = 0
-                    elif isinstance(first, int):
-                        mask = int(first)
-                    elif isinstance(first, (list, tuple, set)):
-                        for sid in first:
-                            s = int(sid)
-                            if 0 <= s < 8:
-                                mask |= (1 << s)
-                    dur = int(entry[1])
-            except Exception:
-                continue
-            phases.append({
-                "mask": mask & 0xFF,
-                "duration_s": max(0, min(255, dur)),
-            })
-        return phases
+        """Fase fallback ternormalisasi untuk payload init serial: [{'mask': int, 'duration_s': int}, ...]."""
+        with self._lock:
+            return [dict(p) for p in self._normalized_fallback]
 
     @property
     def saturation_headway_sec(self) -> float:
-        return float(self.config["saturation_headway_sec"])
+        with self._lock:
+            return float(self.config["saturation_headway_sec"])
 
     @property
     def re_evaluate_interval_sec(self) -> float:
-        return float(self.config["re_evaluate_interval_sec"])
+        with self._lock:
+            return float(self.config["re_evaluate_interval_sec"])
 
     @property
     def serial_port(self) -> str:
-        return str(self.config["serial_port"])
+        with self._lock:
+            return str(self.config["serial_port"])
 
     @property
     def baud_rate(self) -> int:
-        if "baud_rate" in self.config:
-            return int(self.config["baud_rate"])
-        return 115200
+        with self._lock:
+            if "baud_rate" in self.config:
+                return int(self.config["baud_rate"])
+            return 115200
 
     @property
     def yolo_poll_interval_sec(self) -> float:
-        return float(self.config["yolo_poll_interval_sec"])
+        with self._lock:
+            return float(self.config["yolo_poll_interval_sec"])

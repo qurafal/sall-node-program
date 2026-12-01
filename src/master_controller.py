@@ -1,10 +1,11 @@
 import threading
 import time
+import psutil
 from enum import Enum
 
 import serial
 
-from protocol import Command, MasterState, HEADER_BYTES
+from protocol import Command, MasterState, ManualColor
 
 
 POLL_INTERVAL_SEC = 0.02
@@ -20,11 +21,12 @@ class AckStatus(Enum):
 
 
 class MasterController:
-    def __init__(self, config_mgr, serial_handler_factory=None, yolo_worker=None):
+    def __init__(self, config_mgr, serial_handler_factory=None, yolo_worker=None, command_processor=None):
         self.config = config_mgr
         self.serial = None
         self._serial_factory = serial_handler_factory
         self.yolo_worker = yolo_worker
+        self.command_processor = command_processor
         self.state = MasterState.INIT_CLOUD
         self._running = True
         self._lock = threading.Lock()
@@ -49,6 +51,9 @@ class MasterController:
         self._current_phase_active = []
         # active set sebelum re_evaluate() menimpanya (untuk fase RED)
         self._prev_active_before_transition = []
+        # hot-reload
+        self._pending_config_reload = False
+        self._reload_lock = threading.Lock()
         try:
             self.re_evaluate_interval_sec = float(config_mgr.re_evaluate_interval_sec)
         except Exception:
@@ -57,6 +62,55 @@ class MasterController:
             self.min_green = int(config_mgr.min_green)
         except Exception:
             self.min_green = 10
+        # Next-active-set override (thread-safe via self._lock):
+        # {"streams": list[int], "duration_sec": int|None, "immediate": bool}
+        self._forced_next_set: dict | None = None
+
+        # --- Manual / Preemption / Test Lamps state ---
+        self._requested_mode: str | None = None  # "AUTO" or "MANUAL"
+        self._requested_preemption: dict | None = None  # {"streams": [], "duration_sec": int|None}
+        self._requested_resync = False
+        self._preempt_streams: list[int] = []
+        self._preempt_duration_sec: int | None = None
+        self._preempt_start_time: float = 0.0
+        self._preempt_phase = "IDLE"  # IDLE, CLEARING, HOLDING, EXITING
+        # Lamp shadow tracker: stream_id -> "RED"|"YELLOW"|"GREEN"|"OFF"
+        self._lamp_colors: dict[int, str] = {i: "RED" for i in range(8)}
+        # Activity logs for telemetry
+        self._activity_logs: list[str] = []
+        self._max_logs = 20
+        # Test lamps state
+        self._test_lamps_active = False
+        self._test_lamps_stream = 0
+        self._test_lamps_color_idx = 0
+        self._test_lamps_last_step = 0.0
+        self._test_lamps_step_ms = 500
+
+    def _log_activity(self, msg: str):
+        timestamp = time.strftime("%H:%M:%S")
+        self._activity_logs.append(f"[{timestamp}] {msg}")
+        if len(self._activity_logs) > self._max_logs:
+            self._activity_logs = self._activity_logs[-self._max_logs:]
+
+    def _update_lamp_color(self, stream_id: int, color: str):
+        if 0 <= stream_id <= 7:
+            self._lamp_colors[stream_id] = color
+
+    def _update_lamp_colors_from_manual(self, stream_id: int, color_value: int):
+        color_map = {
+            ManualColor.RED: "RED",
+            ManualColor.YELLOW: "YELLOW",
+            ManualColor.GREEN: "GREEN",
+            ManualColor.OFF: "OFF",
+        }
+        self._update_lamp_color(stream_id, color_map.get(color_value, "RED"))
+
+    def _update_lamp_colors_auto_transition(self, outgoing: set, targets: list, y_sec: int):
+        now = time.time()
+        for sid in outgoing:
+            self._update_lamp_color(sid, "YELLOW")
+        for sid in targets:
+            self._update_lamp_color(sid, "GREEN")
 
     @property
     def serial_connected(self):
@@ -64,6 +118,112 @@ class MasterController:
 
     def stop(self):
         self._running = False
+
+    def request_config_reload(self):
+        with self._reload_lock:
+            self._pending_config_reload = True
+        print("[MASTER] Config reload requested")
+
+    def _consume_reload_request(self) -> bool:
+        with self._reload_lock:
+            if self._pending_config_reload:
+                self._pending_config_reload = False
+                return True
+        return False
+
+    def _refresh_runtime_from_config(self):
+        try:
+            self.min_green = int(self.config.min_green)
+        except Exception:
+            pass
+        try:
+            self.re_evaluate_interval_sec = float(self.config.re_evaluate_interval_sec)
+        except Exception:
+            pass
+
+    def _send_heartbeat_keepalive(self):
+        try:
+            self._send(Command.CMD_HEARTBEAT, clear_rx=False)
+            self._last_heartbeat = time.time()
+            return True
+        except Exception as e:
+            print(f"[MASTER][ERR] heartbeat during reload: {e}")
+            return False
+
+    def _perform_config_reload(self):
+        print("[MASTER][RELOAD] Memulai prosedur hot-reload konfigurasi")
+        with self._lock:
+            self._forced_next_set = None
+        affected = sorted(set(self.active_set) | set(self.green_streams))
+        if affected:
+            print(f"[MASTER][RELOAD] Mematikan stream aktif: {[f'S{s}' for s in affected]}")
+            for sid in affected:
+                try:
+                    self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))
+                    st = self._wait_ack_keepalive(Command.ACK_TRANSITION, timeout=2.0)
+                    if st != AckStatus.MATCHED:
+                        print(f"[MASTER][RELOAD] ACK RED S{sid}: {st.value}")
+                except Exception as e:
+                    print(f"[MASTER][RELOAD][ERR] Gagal RED S{sid}: {e}")
+                    self._enter(MasterState.FAULT)
+                    return
+            self.green_streams.clear()
+            self.stream_expires.clear()
+            self.active_set = []
+            self.next_active_set = []
+            self._prev_active_before_transition = []
+
+            try:
+                y_sec = int(self.config.yellow_sec)
+                r_sec = int(self.config.red_sec)
+            except Exception:
+                y_sec, r_sec = 0, 0
+            clearance = max(0, y_sec + r_sec)
+            if clearance > 0:
+                print(f"[MASTER][RELOAD] Menunggu clearance aman {clearance}s (y={y_sec}, r={r_sec}) dengan heartbeat")
+                deadline = time.time() + clearance
+                while self._running:
+                    now = time.time()
+                    if now - self._last_heartbeat >= 1.0:
+                        if not self._send_heartbeat_keepalive():
+                            self._enter(MasterState.FAULT)
+                            return
+                    rem = deadline - now
+                    if rem <= 0:
+                        break
+                    time.sleep(min(0.05, rem))
+        else:
+            self.green_streams.clear()
+            self.stream_expires.clear()
+            self.active_set = []
+            self.next_active_set = []
+            self._prev_active_before_transition = []
+
+        try:
+            ok = self.config.reload_from_disk()
+        except Exception as e:
+            print(f"[MASTER][RELOAD][ERR] Exception reload config: {e}")
+            ok = False
+        if not ok:
+            print(f"[MASTER][RELOAD][ERR] Reload gagal/invalid: {getattr(self.config, 'errors', [])}")
+            self._enter(MasterState.FAULT)
+            return
+
+        self._refresh_runtime_from_config()
+        self._reset_phase_state()
+        self._lookahead_computed = False
+        if self.yolo_worker is not None and hasattr(self.yolo_worker, "refresh_config"):
+            try:
+                self.yolo_worker.refresh_config()
+            except Exception:
+                pass
+
+        try:
+            self._send(Command.CMD_RESYNC)
+        except Exception:
+            pass
+        print("[MASTER][RELOAD] Konfigurasi diterapkan, transisi ke INIT_HARDWARE")
+        self._enter(MasterState.INIT_HARDWARE)
 
     # ---------- Cloud ----------
     def load_cloud_config(self):
@@ -73,7 +233,6 @@ class MasterController:
         except Exception:
             cfg = {}
 
-        # Normalize streams - renumber 0-7 from cloud config order
         streams_raw = cfg.get("streams", {}) if isinstance(cfg, dict) else {}
         streams_norm = {}
         stream_list_ordered = []
@@ -81,7 +240,6 @@ class MasterController:
             if isinstance(streams_raw, list):
                 stream_list_ordered = streams_raw
             elif isinstance(streams_raw, dict):
-                # try to order by key if numeric
                 items = []
                 for k, v in streams_raw.items():
                     try:
@@ -103,7 +261,6 @@ class MasterController:
         except Exception:
             stream_list_ordered = []
 
-        # Renumber 0-7
         for idx, item in enumerate(stream_list_ordered[:8]):
             if isinstance(item, dict):
                 streams_norm[idx] = {
@@ -116,7 +273,6 @@ class MasterController:
 
         self.streams = streams_norm
 
-        # Build conflict matrix 8x8
         cm_raw = cfg.get("conflict_matrix", {}) if isinstance(cfg, dict) else {}
         matrix = [[0] * 8 for _ in range(8)]
         try:
@@ -133,7 +289,6 @@ class MasterController:
                             else:
                                 matrix[i][j] = 0
                     elif isinstance(row, int):
-                        # bitmask
                         for j in range(8):
                             matrix[i][j] = 1 if (row & (1 << j)) else 0
             elif isinstance(cm_raw, dict):
@@ -162,7 +317,7 @@ class MasterController:
                                         continue
                                     if 0 <= j < 8 and j != i:
                                         matrix[i][j] = 1
-                                        matrix[j][i] = 1  # make symmetric if needed
+                                        matrix[j][i] = 1
                                 except Exception:
                                     continue
                         elif isinstance(v, int):
@@ -207,13 +362,6 @@ class MasterController:
         return (queue / lane_count * 1.0) + (max_wait * 0.5)
 
     def re_evaluate(self):
-        """Pick the highest-priority non-conflicting streams to activate next.
-
-        Reads vehicle counts from yolo_worker (if wired), computes PCU per
-        stream, sets queue + green_time, then greedily selects a non-conflicting
-        active set. Returns the chosen active stream id list.
-        """
-        # --- Fetch vehicle counts from YOLO worker ---
         stream_counts = {}
         if self.yolo_worker is not None:
             try:
@@ -221,7 +369,6 @@ class MasterController:
             except Exception:
                 stream_counts = {}
 
-        # --- Compute PCU, queue, green_time per stream ---
         min_g = self.min_green
         try:
             max_extra = int(getattr(self.config, "max_extra_green", 40))
@@ -243,7 +390,6 @@ class MasterController:
             green_t = (pcu / lane_count) * headway
             s["green_time"] = max(min_g, min(min_g + max_extra, green_t))
 
-        # --- Greedy select non-conflicting active set by priority ---
         stream_ids = sorted(self.streams.keys(), key=lambda s: self.priority_score(s), reverse=True)
         active = []
         for sid in stream_ids:
@@ -268,11 +414,8 @@ class MasterController:
 
     def _compute_lookahead(self):
         try:
-            # Save current active set context
             current_active = list(self.active_set)
-            # Run re-evaluate to compute next
             next_set = self.re_evaluate()
-            # Store
             self.next_active_set = list(next_set)
             self._lookahead_computed = True
             self._current_phase_active = current_active
@@ -281,6 +424,42 @@ class MasterController:
             print(f"[MASTER][LOOKAHEAD][ERR] {e}")
             self._lookahead_computed = False
             self.next_active_set = []
+
+    def _run_immediate_override(self, green_streams: list[int], y_sec: int, r_sec: int):
+        for sid in sorted(green_streams):
+            if not self._running:
+                return
+            try:
+                self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))  # RED
+                st = self._wait_ack(Command.ACK_TRANSITION, timeout=2.0)
+                self.green_streams.discard(sid)
+                self.stream_expires.pop(sid, None)
+                self._update_lamp_color(sid, "RED")
+                if st == AckStatus.MATCHED:
+                    print(f"[MASTER][IMMEDIATE] S{sid} RED acknowledged")
+                else:
+                    print(f"[MASTER][IMMEDIATE] S{sid} RED ACK {st.value}")
+            except Exception as e:
+                print(f"[MASTER][IMMEDIATE][ERR] RED S{sid}: {e}")
+            time.sleep(0.01)
+        self.active_set = []
+        self.green_streams.clear()
+        self.stream_expires.clear()
+        self.next_active_set = []
+        self._lookahead_computed = False
+        clearance = y_sec + r_sec
+        if clearance > 0:
+            print(f"[MASTER][IMMEDIATE] Clearance {clearance}s (y={y_sec}, r={r_sec}) dengan heartbeat")
+            deadline = time.time() + clearance
+            while self._running:
+                now = time.time()
+                if now - self._last_heartbeat >= 1.0:
+                    if not self._send_heartbeat_keepalive():
+                        return
+                rem = deadline - now
+                if rem <= 0:
+                    break
+                time.sleep(min(0.05, rem))
 
     # ---------- Serial helpers ----------
     def _open_serial(self):
@@ -305,10 +484,6 @@ class MasterController:
     def _send(self, cmd, payload=b"", clear_rx=True):
         if self.serial is None:
             raise RuntimeError("serial not connected")
-        # Buang ACK/byte basi tepat sebelum command baru dikirim supaya
-        # _wait_ack() tidak pernah "menemukan" ACK dari siklus sebelumnya.
-        # Heartbeat tidak membersihkan RX (bisa memotong frame ACK yang sedang
-        # masuk sebagian).
         if clear_rx:
             clear = getattr(self.serial, "clear_rx_buffer", None)
             if callable(clear):
@@ -316,17 +491,12 @@ class MasterController:
         self.serial.send_frame(cmd, payload)
 
     def _reset_phase_state(self):
-        """Lupakan state green setelah slave (re)inisialisasi via CMD_INIT."""
         self.green_streams.clear()
         self.stream_expires.clear()
         self.active_set = []
         self._prev_active_before_transition = []
 
     def _min_green_elapsed(self) -> bool:
-        """True bila semua stream aktif sudah melewati min_green.
-
-        Stream tanpa entri stream_expires dianggap sudah lewat (tidak memblokir).
-        """
         try:
             min_g = int(self.config.min_green)
         except Exception:
@@ -361,12 +531,6 @@ class MasterController:
         return AckStatus.TIMEOUT
 
     def _wait_ack_keepalive(self, ack_cmd, timeout=None, hb_interval=1.0):
-        """_wait_ack + heartbeat keep-alive selama menunggu ACK.
-
-        Dipakai di STREAM_TRANSITION: satu ACK_TRANSITION yang lambat/timeout
-        (2s) per stream bisa menumpuk jadi >5s tanpa heartbeat dan memicu
-        watchdog ESP32. Dengan ini gap heartbeat tetap <= ~hb_interval.
-        """
         deadline = None if timeout is None else time.time() + timeout
         while self._running:
             now = time.time()
@@ -392,15 +556,192 @@ class MasterController:
             time.sleep(POLL_INTERVAL_SEC)
         return AckStatus.TIMEOUT
 
+    def _send_manual_set(self, stream_id: int, color: int) -> bool:
+        """Send CMD_MANUAL_SET and wait for ACK_TRANSITION. Returns True on success."""
+        payload = bytes([stream_id & 0xFF, color & 0xFF])
+        try:
+            self._send(Command.CMD_MANUAL_SET, payload)
+            st = self._wait_ack_keepalive(Command.ACK_TRANSITION, timeout=2.0)
+            if st == AckStatus.MATCHED:
+                self._update_lamp_colors_from_manual(stream_id, color)
+                return True
+            else:
+                print(f"[MASTER][MANUAL] ACK_TRANSITION for S{stream_id}: {st.value}")
+                return False
+        except Exception as e:
+            print(f"[MASTER][MANUAL][ERR] S{stream_id}: {e}")
+            return False
+
+    def _send_manual_set_broadcast(self, color: int) -> bool:
+        """Send CMD_MANUAL_SET to all streams (0xFF) and wait for ACK_TRANSITION."""
+        payload = bytes([0xFF, color & 0xFF])
+        try:
+            self._send(Command.CMD_MANUAL_SET, payload)
+            st = self._wait_ack_keepalive(Command.ACK_TRANSITION, timeout=2.0)
+            if st == AckStatus.MATCHED:
+                for sid in range(8):
+                    self._update_lamp_colors_from_manual(sid, color)
+                return True
+            else:
+                print(f"[MASTER][MANUAL] ACK_TRANSITION broadcast: {st.value}")
+                return False
+        except Exception as e:
+            print(f"[MASTER][MANUAL][ERR] broadcast: {e}")
+            return False
+
+    def _neutralize_to_red(self, r_sec: int) -> bool:
+        """Set all streams to RED, wait r_sec with heartbeat. Returns True on success."""
+        print(f"[MASTER] Neutralizing: all streams RED, waiting {r_sec}s clearance")
+        # Use CMD_MANUAL_SET broadcast for immediate all-red
+        if not self._send_manual_set_broadcast(ManualColor.RED):
+            return False
+        
+        if r_sec > 0:
+            deadline = time.time() + r_sec
+            while self._running:
+                now = time.time()
+                if now - self._last_heartbeat >= 1.0:
+                    if not self._send_heartbeat_keepalive():
+                        return False
+                rem = deadline - now
+                if rem <= 0:
+                    break
+                time.sleep(min(0.05, rem))
+        return True
+
+    def _exit_manual_override(self):
+        """Send CMD_RESYNC + CMD_INIT to exit MANUAL_OVERRIDE on ESP32."""
+        print("[MASTER] Exiting MANUAL_OVERRIDE: sending RESYNC + INIT")
+        try:
+            self._send(Command.CMD_RESYNC)
+            time.sleep(0.1)
+        except Exception:
+            pass
+        
+        # Re-send INIT to re-initialize slave
+        y_sec = int(self.config.yellow_sec)
+        r_sec = int(self.config.red_sec)
+        matrix_bytes = bytearray()
+        for i in range(8):
+            b = 0
+            for j in range(8):
+                if self.conflict_matrix[i][j]:
+                    b |= (1 << j)
+            matrix_bytes.append(b)
+        payload = bytearray([y_sec & 0xFF, r_sec & 0xFF]) + bytes(matrix_bytes)
+        fb = getattr(self.config, "fallback_sequence", [])
+        if isinstance(fb, list):
+            for phase in fb:
+                try:
+                    mask = int(phase.get("mask", 0)) & 0xFF
+                    dur = int(phase.get("duration_s", 0)) & 0xFF
+                    payload.append(mask)
+                    payload.append(dur)
+                except Exception:
+                    continue
+        
+        try:
+            self._send(Command.CMD_INIT, bytes(payload))
+            status = self._wait_ack(Command.ACK_INIT_OK, timeout=5.0)
+            if status == AckStatus.MATCHED:
+                print("[MASTER] Slave re-initialized successfully")
+                self._reset_phase_state()
+            else:
+                print(f"[MASTER][ERR] INIT after RESYNC failed: {status.value}")
+        except Exception as e:
+            print(f"[MASTER][ERR] sending INIT after RESYNC: {e}")
+
     # ---------- State transitions ----------
     def _enter(self, state):
         self.state = state
         self._state_entered_at = time.time()
+        self._log_activity(f"State: {state}")
         print(f"[MASTER] -> {state}")
 
     def run(self):
         while self._running:
             try:
+                if self._consume_reload_request():
+                    self._perform_config_reload()
+                    continue
+
+                now = time.time()
+
+                # Process mode change requests
+                with self._lock:
+                    requested_mode = self._requested_mode
+                    self._requested_mode = None
+                
+                if requested_mode == "MANUAL" and self.state != MasterState.MANUAL:
+                    if self.state in (MasterState.RE_EVALUATE, MasterState.STREAM_TRANSITION, MasterState.ACTIVE_FLOW, MasterState.PREEMPTION):
+                        print(f"[MASTER] Switching from {self.state} to MANUAL")
+                        # Stop all auto logic, preserve lamp positions
+                        self.green_streams.clear()
+                        self.stream_expires.clear()
+                        self.active_set = []
+                        self.next_active_set = []
+                        self._lookahead_computed = False
+                        self._enter(MasterState.MANUAL)
+                    elif self.state == MasterState.FAULT:
+                        # From fault, need to re-init hardware first
+                        pass
+                
+                elif requested_mode == "AUTO" and self.state == MasterState.MANUAL:
+                    print("[MASTER] Switching from MANUAL to AUTO (neutralization)")
+                    # Safe neutralization
+                    try:
+                        r_sec = int(self.config.red_sec)
+                    except Exception:
+                        r_sec = 0
+                    if self._neutralize_to_red(r_sec):
+                        self._exit_manual_override()
+                        self._enter(MasterState.RE_EVALUATE)
+                    else:
+                        print("[MASTER][ERR] Neutralization failed, staying in MANUAL")
+
+                # Process preemption requests
+                with self._lock:
+                    requested_preempt = self._requested_preemption
+                    self._requested_preemption = None
+                
+                if requested_preempt is not None:
+                    self._preempt_streams = requested_preempt.get("streams", [])
+                    self._preempt_duration_sec = requested_preempt.get("duration_sec")
+                    self._preempt_start_time = now
+                    self._preempt_phase = "CLEARING"
+                    if self.state != MasterState.PREEMPTION:
+                        self._enter(MasterState.PREEMPTION)
+
+                # Process resync request
+                with self._lock:
+                    if self._requested_resync:
+                        self._requested_resync = False
+                        if self.state in (MasterState.MANUAL, MasterState.PREEMPTION):
+                            # In MANUAL/PREEMPTION, resync means exit to AUTO
+                            try:
+                                r_sec = int(self.config.red_sec)
+                            except Exception:
+                                r_sec = 0
+                            if self._neutralize_to_red(r_sec):
+                                self._exit_manual_override()
+                                self._enter(MasterState.RE_EVALUATE)
+                        else:
+                            # In AUTO states, just resync hardware
+                            try:
+                                self._send(Command.CMD_RESYNC)
+                                print("[MASTER] RESYNC sent")
+                            except Exception as e:
+                                print(f"[MASTER][ERR] RESYNC: {e}")
+
+                # Heartbeat keepalive for all states
+                if now - self._last_heartbeat >= 1.0:
+                    try:
+                        self._send(Command.CMD_HEARTBEAT, clear_rx=False)
+                    except Exception:
+                        self._enter(MasterState.FAULT)
+                        continue
+                    self._last_heartbeat = now
+
                 if self.state == MasterState.INIT_CLOUD:
                     self.load_cloud_config()
                     self._enter(MasterState.INIT_HARDWARE)
@@ -410,10 +751,8 @@ class MasterController:
                         if self.serial is None:
                             time.sleep(RECONNECT_DELAY_SEC)
                             continue
-                    # Build CMD_INIT payload
                     y_sec = int(self.config.yellow_sec)
                     r_sec = int(self.config.red_sec)
-                    # MATRIX 8 bytes
                     matrix_bytes = bytearray()
                     for i in range(8):
                         b = 0
@@ -422,41 +761,14 @@ class MasterController:
                                 b |= (1 << j)
                         matrix_bytes.append(b)
                     payload = bytearray([y_sec & 0xFF, r_sec & 0xFF]) + bytes(matrix_bytes)
-                    # Fase fallback: pasangan [MASK, DURATION_S] (mask 0..255, dur 0..255)
                     fb = getattr(self.config, "fallback_sequence", [])
                     if isinstance(fb, list):
                         for phase in fb:
                             try:
-                                if isinstance(phase, dict):
-                                    if "mask" in phase:
-                                        mask = int(phase["mask"])
-                                    else:
-                                        active = phase.get("active_streams", phase.get("streams", []))
-                                        mask = 0
-                                        if isinstance(active, (list, tuple, set)):
-                                            for sid in active:
-                                                s = int(sid)
-                                                if 0 <= s < 8:
-                                                    mask |= (1 << s)
-                                    dur = int(phase.get("duration_s", phase.get("duration", 0)))
-                                elif isinstance(phase, (list, tuple)) and len(phase) >= 2:
-                                    first = phase[0]
-                                    if isinstance(first, bool):
-                                        mask = 0
-                                    elif isinstance(first, int):
-                                        mask = int(first)
-                                    else:
-                                        mask = 0
-                                        if isinstance(first, (list, tuple, set)):
-                                            for sid in first:
-                                                s = int(sid)
-                                                if 0 <= s < 8:
-                                                    mask |= (1 << s)
-                                    dur = int(phase[1])
-                                else:
-                                    continue
-                                payload.append(max(0, min(255, mask)) & 0xFF)
-                                payload.append(max(0, min(255, dur)) & 0xFF)
+                                mask = int(phase.get("mask", 0)) & 0xFF
+                                dur = int(phase.get("duration_s", 0)) & 0xFF
+                                payload.append(mask)
+                                payload.append(dur)
                             except Exception:
                                 continue
                     print(f"[MASTER][INIT] CMD_INIT payload={len(payload)} bytes (y={y_sec}, r={r_sec}, fallback_phases={len(fb) if isinstance(fb, list) else 0})")
@@ -468,11 +780,9 @@ class MasterController:
                         continue
                     status = self._wait_ack(Command.ACK_INIT_OK, timeout=5.0)
                     if status == AckStatus.MATCHED:
-                        # slave baru saja di-reset -> tidak ada stream yang GREEN
                         self._reset_phase_state()
                         self._enter(MasterState.RE_EVALUATE)
                     elif status in (AckStatus.TIMEOUT, AckStatus.NO_SERIAL, AckStatus.ERROR):
-                        # bounded single retry on transient causes
                         print(f"[MASTER][INIT] ACK_INIT_OK {status.value}; retrying once")
                         try:
                             self._send(Command.CMD_INIT, bytes(payload))
@@ -491,14 +801,43 @@ class MasterController:
                         print(f"[MASTER][INIT] ACK_INIT_OK {status.value}")
                         self._enter(MasterState.FAULT)
                 elif self.state == MasterState.RE_EVALUATE:
-                    # Simpan active set SEBELUM re_evaluate() menimpanya, supaya
-                    # STREAM_TRANSITION tahu stream mana yang harus di-RED dulu.
                     self._prev_active_before_transition = list(self.active_set)
-                    self.re_evaluate()
+                    forced = None
+                    with self._lock:
+                        if self._forced_next_set is not None:
+                            forced = self._forced_next_set
+                            self._forced_next_set = None
+                    if forced is not None:
+                        streams = []
+                        for s in (forced.get("streams") or []):
+                            try:
+                                sid = int(s)
+                            except Exception:
+                                continue
+                            if 0 <= sid < 8 and sid not in streams:
+                                streams.append(sid)
+                        duration_sec = forced.get("duration_sec")
+                        try:
+                            min_g = int(self.config.min_green)
+                        except Exception:
+                            min_g = 10
+                        if (
+                            isinstance(duration_sec, bool)
+                            or not isinstance(duration_sec, int)
+                            or not (1 <= duration_sec <= 255)
+                        ):
+                            green_t = min_g
+                        else:
+                            green_t = duration_sec
+                        self.active_set = streams
+                        for sid in self.active_set:
+                            if sid in self.streams:
+                                self.streams[sid]["green_time"] = green_t
+                        print(f"[MASTER][RE_EVALUATE] Override next active set: {[f'S{s}' for s in streams]} (green_time={green_t}s)")
+                    else:
+                        self.re_evaluate()
                     self._enter(MasterState.STREAM_TRANSITION)
                 elif self.state == MasterState.STREAM_TRANSITION:
-                    # Dua fase: (1) RED + clearance all-red untuk stream keluar,
-                    # (2) GREEN untuk stream masuk yang belum hijau.
                     prev_active = set(self._prev_active_before_transition) | set(self.green_streams)
                     new_set = list(self.active_set)
                     try:
@@ -509,7 +848,6 @@ class MasterController:
                         self._enter(MasterState.FAULT)
                         continue
 
-                    # ---- Fase 1: RED untuk stream yang keluar / berkonflik ----
                     outgoing = set()
                     for sid in prev_active:
                         if sid not in new_set:
@@ -532,6 +870,7 @@ class MasterController:
                                 st = self._wait_ack_keepalive(Command.ACK_TRANSITION, timeout=2.0)
                                 self.green_streams.discard(sid)
                                 self.stream_expires.pop(sid, None)
+                                self._update_lamp_color(sid, "RED")
                                 if st == AckStatus.MATCHED:
                                     print(f"[MASTER][TRANSITION]   S{sid} RED acknowledged")
                                 else:
@@ -544,8 +883,6 @@ class MasterController:
                         if self.state != MasterState.STREAM_TRANSITION:
                             continue
 
-                        # Tunggu clearance penuh slave (all-red) sambil heartbeat
-                        # dikirim tiap 1.0s agar watchdog 5s ESP32 tidak trip.
                         clearance = y_sec + r_sec
                         if clearance > 0:
                             deadline = time.time() + clearance
@@ -569,7 +906,6 @@ class MasterController:
                                 continue
                             print(f"[MASTER][TRANSITION] Clearance {clearance}s selesai (heartbeat terkirim={beats})")
 
-                    # ---- Fase 2: GREEN untuk stream masuk yang belum hijau ----
                     already_green = [s for s in new_set if s in self.green_streams]
                     targets = [s for s in new_set if s not in self.green_streams]
                     if already_green:
@@ -589,6 +925,7 @@ class MasterController:
                             if status == AckStatus.MATCHED:
                                 self.green_streams.add(sid)
                                 self.stream_expires[sid] = time.time() + green_t
+                                self._update_lamp_color(sid, "GREEN")
                             else:
                                 if status == AckStatus.REJECTED:
                                     print(f"[MASTER][TRANSITION] ACK_REJECTED for S{sid} (target GREEN)")
@@ -596,9 +933,10 @@ class MasterController:
                                     print(f"[MASTER][TRANSITION] ACK {status.value} for S{sid} (target GREEN)")
                                 self.green_streams.discard(sid)
                                 self.stream_expires.pop(sid, None)
+                                self._update_lamp_color(sid, "RED")
                         except Exception as e:
                             print(f"[MASTER][ERR] stream transition {sid}: {e}")
-                        time.sleep(0.01)  # small real-time delay
+                        time.sleep(0.01)
                     self.active_set = [s for s in new_set if s in self.green_streams]
                     if not self.active_set:
                         print("[MASTER][TRANSITION] Tidak ada stream yang berhasil di-GREEN-kan")
@@ -608,15 +946,6 @@ class MasterController:
                     self._state_entered_at = time.time()
                     self._prev_active_before_transition = []
                 elif self.state == MasterState.ACTIVE_FLOW:
-                    now = time.time()
-                    # Send heartbeat every 1 second
-                    if now - self._last_heartbeat >= 1.0:
-                        try:
-                            self._send(Command.CMD_HEARTBEAT, clear_rx=False)
-                        except Exception:
-                            self._enter(MasterState.FAULT)
-                            continue
-                        self._last_heartbeat = now
                     # Poll for ACK_CLEARED from ESP32 (green+yellow finished)
                     try:
                         frames = self.serial.read_frames() if self.serial is not None else []
@@ -624,8 +953,6 @@ class MasterController:
                         frames = []
                     for cmd, _ in frames:
                         if cmd == Command.ACK_CLEARED:
-                            # Slave sudah menyelesaikan green+yellow -> tidak ada
-                            # stream yang masih GREEN, jadi tidak perlu RED/clearance.
                             self.green_streams.clear()
                             self.stream_expires.clear()
                             self._prev_active_before_transition = []
@@ -635,14 +962,12 @@ class MasterController:
                                 self._enter(MasterState.STREAM_TRANSITION)
                             else:
                                 self._enter(MasterState.RE_EVALUATE)
-                            need_re_eval = False
                             break
                     if self.state != MasterState.ACTIVE_FLOW:
                         continue
                     # Check expirations and gap-out
                     need_re_eval = False
                     if self.ambulance_detected:
-                        # kill conflicting streams
                         self.ambulance_detected = False
                         print("[MASTER][ACTIVE] Ambulance detected - triggering re-evaluation")
                         need_re_eval = True
@@ -651,18 +976,18 @@ class MasterController:
                             expires = self.stream_expires.get(sid)
                             if expires is not None and now >= expires:
                                 try:
-                                    print(f"[MASTER][ACTIVE] S{sid} expired (now={now:.1f} >= expires={expires:.1f}) - setting RED, triggering re-evaluation")
-                                    self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))  # RED
+                                    print(f"[MASTER][ACTIVE] S{sid} expired - setting RED, triggering re-evaluation")
+                                    self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))
                                     st = self._wait_ack(Command.ACK_TRANSITION, timeout=1.0)
                                     if st != AckStatus.MATCHED:
                                         print(f"[MASTER][ACTIVE] RED ACK {st.value} for S{sid}")
                                     self.green_streams.discard(sid)
                                     self.stream_expires.pop(sid, None)
+                                    self._update_lamp_color(sid, "RED")
                                 except Exception:
                                     pass
                                 need_re_eval = True
                                 break
-                            # gap-out: if past min_green and queue == 0
                             green_t = self.streams.get(sid, {}).get("green_time", 10)
                             s_info = self.streams.get(sid, {})
                             try:
@@ -671,19 +996,18 @@ class MasterController:
                                 min_g = 10
                             if expires is not None and now > (expires - green_t + min_g) and s_info.get("queue", 0) == 0:
                                 try:
-                                    print(f"[MASTER][ACTIVE] S{sid} gap-out: past min_green ({min_g}s) with queue=0 - setting RED, triggering re-evaluation")
+                                    print(f"[MASTER][ACTIVE] S{sid} gap-out - setting RED, triggering re-evaluation")
                                     self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))
                                     st = self._wait_ack(Command.ACK_TRANSITION, timeout=1.0)
                                     if st != AckStatus.MATCHED:
                                         print(f"[MASTER][ACTIVE] RED ACK {st.value} for S{sid}")
                                     self.green_streams.discard(sid)
                                     self.stream_expires.pop(sid, None)
+                                    self._update_lamp_color(sid, "RED")
                                 except Exception:
                                     pass
                                 need_re_eval = True
                                 break
-                    # Periodic check - jangan preempt sebelum min_green terpenuhi
-                    # (kecuali emergency preemption di atas).
                     if not need_re_eval and now - self._last_re_evaluate > self.re_evaluate_interval_sec:
                         if self.active_set and not self._min_green_elapsed():
                             if now - self._last_min_green_warn >= 2.0:
@@ -696,19 +1020,167 @@ class MasterController:
                     if need_re_eval:
                         self._enter(MasterState.RE_EVALUATE)
                         continue
-
+                elif self.state == MasterState.MANUAL:
+                    # Process commands from CommandProcessor
+                    if self.command_processor:
+                        commands = self.command_processor.get_pending_commands()
+                        for cmd in commands:
+                            if cmd["type"] == "MANUAL_SET":
+                                stream_id = cmd["stream"]
+                                color = cmd["color"]
+                                self._send_manual_set(stream_id, color)
+                    
+                    # Update blink state
+                    if self.command_processor:
+                        blink_cmds = self.command_processor.update_blink(now)
+                        for cmd in blink_cmds:
+                            self._send_manual_set(cmd["stream"], cmd["color"])
+                    
+                    # Update test lamps state
+                    if self.command_processor:
+                        test_cmds = self.command_processor.update_test_lamps(now)
+                        for cmd in test_cmds:
+                            self._send_manual_set(cmd["stream"], cmd["color"])
+                    
+                    time.sleep(POLL_INTERVAL_SEC)
+                elif self.state == MasterState.PREEMPTION:
+                    # PREEMPTION state machine
+                    if self._preempt_phase == "CLEARING":
+                        # Turn off conflicting streams, wait y_sec + r_sec
+                        all_streams = set(range(8))
+                        preempt_set = set(self._preempt_streams)
+                        conflicting = set()
+                        for sid in preempt_set:
+                            for other in range(8):
+                                if other != sid and (self.conflict_matrix[sid][other] or self.conflict_matrix[other][sid]):
+                                    conflicting.add(other)
+                        # Also turn off any currently green streams that are not in preempt_set
+                        for sid in self.green_streams:
+                            if sid not in preempt_set:
+                                conflicting.add(sid)
+                        
+                        if conflicting:
+                            print(f"[MASTER][PREEMPTION] Clearing conflicting streams: {[f'S{s}' for s in sorted(conflicting)]}")
+                            for sid in sorted(conflicting):
+                                try:
+                                    self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))
+                                    st = self._wait_ack_keepalive(Command.ACK_TRANSITION, timeout=2.0)
+                                    self.green_streams.discard(sid)
+                                    self.stream_expires.pop(sid, None)
+                                    self._update_lamp_color(sid, "RED")
+                                except Exception as e:
+                                    print(f"[MASTER][PREEMPTION][ERR] clearing S{sid}: {e}")
+                            time.sleep(0.01)
+                        
+                        # Wait y_sec + r_sec clearance
+                        try:
+                            y_sec = int(self.config.yellow_sec)
+                            r_sec = int(self.config.red_sec)
+                        except Exception:
+                            y_sec, r_sec = 0, 0
+                        clearance = y_sec + r_sec
+                        if clearance > 0:
+                            print(f"[MASTER][PREEMPTION] Waiting clearance {clearance}s (y={y_sec}, r={r_sec})")
+                            deadline = time.time() + clearance
+                            while self._running:
+                                nowh = time.time()
+                                if nowh - self._last_heartbeat >= 1.0:
+                                    try:
+                                        self._send(Command.CMD_HEARTBEAT, clear_rx=False)
+                                    except Exception as e:
+                                        print(f"[MASTER][ERR] clearance heartbeat: {e}")
+                                        self._enter(MasterState.FAULT)
+                                        break
+                                    self._last_heartbeat = nowh
+                                rem = deadline - nowh
+                                if rem <= 0:
+                                    break
+                                time.sleep(min(0.05, rem))
+                        
+                        if self._preempt_streams:
+                            # Set preempt streams to GREEN
+                            print(f"[MASTER][PREEMPTION] Setting preempt streams GREEN: {[f'S{s}' for s in self._preempt_streams]}")
+                            for sid in self._preempt_streams:
+                                try:
+                                    self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x01]))
+                                    st = self._wait_ack_keepalive(Command.ACK_TRANSITION, timeout=2.0)
+                                    if st == AckStatus.MATCHED:
+                                        self.green_streams.add(sid)
+                                        self.stream_expires[sid] = time.time() + (self._preempt_duration_sec or self.min_green)
+                                        self._update_lamp_color(sid, "GREEN")
+                                    else:
+                                        print(f"[MASTER][PREEMPTION] GREEN ACK for S{sid}: {st.value}")
+                                except Exception as e:
+                                    print(f"[MASTER][PREEMPTION][ERR] GREEN S{sid}: {e}")
+                            self._preempt_phase = "HOLDING"
+                        else:
+                            # EMERGENCY_ALL_RED: all streams already RED, hold indefinitely
+                            self._preempt_phase = "HOLDING"
+                    
+                    elif self._preempt_phase == "HOLDING":
+                        # Check for expiry or release
+                        if self._preempt_streams and self._preempt_duration_sec is not None:
+                            if now - self._preempt_start_time >= self._preempt_duration_sec:
+                                print(f"[MASTER][PREEMPTION] Duration expired, exiting")
+                                self._preempt_phase = "EXITING"
+                        # Check for release request (empty preempt or SET_MODE AUTO)
+                        # The mode change is handled at top of loop
+                    
+                    elif self._preempt_phase == "EXITING":
+                        # Set all streams RED, wait r_sec, RESYNC+INIT, go to RE_EVALUATE
+                        print("[MASTER][PREEMPTION] Exiting: neutralizing all streams")
+                        try:
+                            r_sec = int(self.config.red_sec)
+                        except Exception:
+                            r_sec = 0
+                        
+                        # Turn off all green streams
+                        for sid in list(self.green_streams):
+                            try:
+                                self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x00]))
+                                self._wait_ack(Command.ACK_TRANSITION, timeout=1.0)
+                                self._update_lamp_color(sid, "RED")
+                            except Exception:
+                                pass
+                        self.green_streams.clear()
+                        self.stream_expires.clear()
+                        
+                        if r_sec > 0:
+                            deadline = time.time() + r_sec
+                            while self._running:
+                                nowh = time.time()
+                                if nowh - self._last_heartbeat >= 1.0:
+                                    try:
+                                        self._send(Command.CMD_HEARTBEAT, clear_rx=False)
+                                    except Exception as e:
+                                        print(f"[MASTER][ERR] exit clearance heartbeat: {e}")
+                                        self._enter(MasterState.FAULT)
+                                        break
+                                    self._last_heartbeat = nowh
+                                rem = deadline - nowh
+                                if rem <= 0:
+                                    break
+                                time.sleep(min(0.05, rem))
+                        
+                        # Exit MANUAL_OVERRIDE
+                        self._exit_manual_override()
+                        
+                        # Reset preemption state
+                        self._preempt_streams = []
+                        self._preempt_duration_sec = None
+                        self._preempt_phase = "IDLE"
+                        
+                        self._enter(MasterState.RE_EVALUATE)
+                    
+                    time.sleep(POLL_INTERVAL_SEC)
                 elif self.state == MasterState.FAULT:
                     try:
                         self._send(Command.CMD_RESYNC)
                     except Exception:
                         pass
                     time.sleep(RECONNECT_DELAY_SEC)
-                    # Selalu kembali ke handshake: jangan pernah menjalankan trafik
-                    # di atas slave yang belum terinisialisasi.
                     print("[MASTER][FAULT] re-init slave via INIT_HARDWARE")
                     self._enter(MasterState.INIT_HARDWARE)
-                elif self.state == MasterState.PREEMPTION:
-                    time.sleep(POLL_INTERVAL_SEC)
             except serial.SerialException as e:
                 print(f"[MASTER][WARN] serial disconnect: {e}")
                 self._close_serial()
@@ -724,3 +1196,100 @@ class MasterController:
     # public hooks
     def trigger_preemption(self):
         self._enter(MasterState.PREEMPTION)
+
+    def set_next_active_set(self, streams: list[int], duration_sec: int | None = None, immediate: bool = False) -> dict:
+        payload = {
+            "streams": list(streams),
+            "duration_sec": duration_sec,
+            "immediate": bool(immediate),
+        }
+        with self._lock:
+            self._forced_next_set = payload
+            state = self.state
+            green_now = list(self.green_streams)
+            try:
+                y_sec = int(self.config.yellow_sec)
+                r_sec = int(self.config.red_sec)
+            except Exception:
+                y_sec, r_sec = 0, 0
+            do_immediate = bool(immediate) and state == MasterState.ACTIVE_FLOW and bool(green_now)
+        if do_immediate:
+            self._run_immediate_override(green_now, y_sec, r_sec)
+            with self._lock:
+                if self.state == MasterState.ACTIVE_FLOW:
+                    self._enter(MasterState.RE_EVALUATE)
+        return payload
+
+    def get_next_active_set(self) -> dict | None:
+        with self._lock:
+            if self._forced_next_set is None:
+                return None
+            return dict(self._forced_next_set)
+
+    def clear_next_active_set(self) -> bool:
+        with self._lock:
+            if self._forced_next_set is None:
+                return False
+            self._forced_next_set = None
+            return True
+
+    def get_telemetry_snapshot(self) -> dict:
+        """Thread-safe telemetry snapshot for WebSocket broadcast."""
+        with self._lock:
+            # CPU & RAM
+            try:
+                cpu_temp = None
+                # Try to read CPU temp on Raspberry Pi
+                try:
+                    with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
+                        cpu_temp = int(f.read().strip()) / 1000.0
+                except Exception:
+                    pass
+                ram = psutil.virtual_memory()
+                ram_pct = ram.percent
+            except Exception:
+                cpu_temp = None
+                ram_pct = 0.0
+            
+            # Stream info
+            streams_info = []
+            for sid in range(8):
+                s = self.streams.get(sid, {})
+                streams_info.append({
+                    "id": sid,
+                    "label": f"S{sid}",
+                    "color": self._lamp_colors.get(sid, "RED"),
+                    "lane_count": s.get("lane_count", 1),
+                    "queue": s.get("queue", 0),
+                })
+            
+            # Clearance remaining
+            clearance_remaining = 0.0
+            if self.state == MasterState.STREAM_TRANSITION:
+                try:
+                    y_sec = int(self.config.yellow_sec)
+                    r_sec = int(self.config.red_sec)
+                    clearance_remaining = max(0.0, y_sec + r_sec - (time.time() - self._state_entered_at))
+                except Exception:
+                    clearance_remaining = 0.0
+            elif self.state == MasterState.PREEMPTION and self._preempt_phase == "CLEARING":
+                try:
+                    y_sec = int(self.config.yellow_sec)
+                    r_sec = int(self.config.red_sec)
+                    clearance_remaining = max(0.0, y_sec + r_sec - (time.time() - self._state_entered_at))
+                except Exception:
+                    clearance_remaining = 0.0
+            
+            return {
+                "master_state": self.state.value,
+                "is_transitioning": self.state in (MasterState.STREAM_TRANSITION, MasterState.PREEMPTION),
+                "clearance_remaining_sec": round(clearance_remaining, 1),
+                "streams": streams_info,
+                "conflict_matrix": self.conflict_matrix,
+                "health": {
+                    "cpu_temp": cpu_temp,
+                    "ram_pct": ram_pct,
+                    "esp32_online": self.serial_connected,
+                },
+                "logs": list(self._activity_logs),
+            }

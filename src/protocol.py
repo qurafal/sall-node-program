@@ -10,6 +10,7 @@ class Command(IntEnum):
     ACK_REJECTED = 0xFF
     CMD_HEARTBEAT = 0x40
     CMD_RESYNC = 0x50
+    CMD_MANUAL_SET = 0x60
     CMD_UTILS = 0x02
 
 
@@ -21,20 +22,31 @@ class MasterState(str, Enum):
     ACTIVE_FLOW = "ACTIVE_FLOW"
     PREEMPTION = "PREEMPTION"
     FAULT = "FAULT"
+    MANUAL = "MANUAL"
+
+
+class ManualColor(IntEnum):
+    RED = 0x00
+    YELLOW = 0x01
+    GREEN = 0x02
+    OFF = 0x03
+
 
 class UtilsCmd(IntEnum):
-    UTILS_HELP           = 0x01
-    UTILS_SIMULATE_ON    = 0x02
-    UTILS_SIMULATE_OFF   = 0x03
+    UTILS_HELP = 0x01
+    UTILS_SIMULATE_ON = 0x02
+    UTILS_SIMULATE_OFF = 0x03
 
 
 HEADER_BYTES = bytes([0xAB, 0xCD, 0xFF])
 
 DIRECTIONS = ("N", "S", "E", "W")
 
+
 def build_frame(cmd: int, payload: bytes = b'') -> bytes:
     length = 1 + len(payload)
     return HEADER_BYTES + bytes([length, cmd]) + payload
+
 
 def parse_stream(buffer: bytearray):
     frames = []

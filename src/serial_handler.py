@@ -1,12 +1,18 @@
 import threading
 import time
+import sys
 
 import serial
 
 from protocol import HEADER_BYTES, build_frame, parse_stream
 
-# ESP32 reset (DTR/RTS) saat port dibuka -> beri waktu boot sebelum I/O pertama.
-OPEN_SETTLE_SEC = 2.0
+try:
+    import termios
+except Exception:  # pragma: no cover - non-POSIX
+    termios = None
+
+# Settle minimal setelah open (tanpa mengandalkan reboot ESP32).
+OPEN_SETTLE_SEC = 0.2
 
 
 class SerialHandler:
@@ -17,18 +23,49 @@ class SerialHandler:
         self.serial = None
         self._open()
 
+    def _disable_hupcl_posix(self):
+        """Nonaktifkan HUPCL agar ESP32 tidak reset saat proses Python tutup/restart (POSIX)."""
+        if termios is None or self.serial is None:
+            return
+        try:
+            if not sys.platform.startswith(("linux", "darwin", "freebsd", "openbsd", "netbsd")):
+                return
+            fd = self.serial.fileno()
+            attrs = termios.tcgetattr(fd)
+            # c_cflag index 2
+            attrs[2] &= ~getattr(termios, "HUPCL", 0)
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        except Exception:
+            pass
+
     def _open(self):
-        self.serial = serial.Serial(
-            port=self.config.serial_port,
-            baudrate=self.config.baud_rate,
-            timeout=0,
-        )
-        # Membuka port men-toggle DTR/RTS -> ESP32 reboot. Tunggu boot selesai
-        # (jangan kirim CMD_INIT ke bootloader), lalu buang boot log & sisa byte.
-        time.sleep(OPEN_SETTLE_SEC)
+        # Buka port tanpa memicu auto-reset (DTR/RTS low sebelum open)
+        ser = serial.Serial()
+        ser.port = self.config.serial_port
+        ser.baudrate = self.config.baud_rate
+        ser.timeout = 0
+        try:
+            ser.dtr = False
+            ser.rts = False
+        except Exception:
+            pass
+        ser.open()
+        try:
+            ser.dtr = False
+            ser.rts = False
+        except Exception:
+            pass
+        self.serial = ser
+        self._disable_hupcl_posix()
+        # Flush buffer & settle minimal; sinkronisasi state via CMD_RESYNC/CMD_INIT
         try:
             self.serial.reset_input_buffer()
             self.serial.reset_output_buffer()
+        except Exception:
+            pass
+        time.sleep(OPEN_SETTLE_SEC)
+        try:
+            self.serial.reset_input_buffer()
         except Exception:
             pass
 
@@ -46,10 +83,13 @@ class SerialHandler:
             pass
         self._buffer.clear()
 
+    @property
     def is_open(self) -> bool:
         return self.serial is not None and self.serial.is_open
 
     def read_frames(self):
+        if self.serial is None:
+            return []
         data = self.serial.read_all()
         if data:
             self._buffer.extend(data)
@@ -77,13 +117,19 @@ class SerialHandler:
         del buf[:i]
 
     def send_frame(self, cmd: int, payload: bytes = b''):
+        if self.serial is None:
+            raise RuntimeError("serial not connected")
         frame = build_frame(cmd, payload)
         with self._write_lock:
             self.serial.write(frame)
             self.serial.flush()
 
     def close(self):
-        if self.serial is not None and self.serial.is_open:
-            self.serial.close()
+        try:
+            if self.serial is not None and self.serial.is_open:
+                self.serial.close()
+        except Exception:
+            pass
         self.serial = None
         self._buffer.clear()
+

@@ -1,6 +1,6 @@
-# Smart Traffic Light — Stream-Based Staggered Controller
+# Smart Traffic Light — Stream-Based Staggered Controller (SALLL / SIGAP-LALIN)
 
-Raspberry Pi (master) + ESP32-S3 (slave) traffic light controller using a stream-based staggered architecture. The master owns all green timers in RAM and sends state-change commands to the slave over a custom binary UART protocol.
+Raspberry Pi (master Node) + ESP32-S3 (slave) adaptive traffic-light controller. The master owns all green timers in RAM and sends state-change commands to the slave over a custom binary UART protocol. A FastAPI HTTP API lets the Web UI queue or force the next active stream set without touching ESP32 firmware.
 
 ## Architecture
 
@@ -9,82 +9,66 @@ Raspberry Pi (master) + ESP32-S3 (slave) traffic light controller using a stream
 │  Raspberry Pi (master)     │   AB CD FF LEN CMD   │  ESP32-S3 (slave)        │
 │  - yolo_worker            │ ── CMD_INIT ───────► │  - stream executor       │
 │  - master_controller      │ ── CMD_SET_STREAM ─► │  - conflict enforcement  │
-│  - RE_EVALUATE logic      │ ── CMD_HEARTBEAT ───► │  - watchdog              │
-│  - CLI (daemon thread)    │ ◄── ACK_... ──────── │                          │
+│  - web_server (FastAPI)   │ ── CMD_HEARTBEAT ───► │  - watchdog              │
+│  - RE_EVALUATE logic      │ ◄── ACK_... ──────── │                          │
 └────────────────────────────┘                      └──────────────────────────┘
 ```
 
+## Project Structure
+
+| Path | Purpose |
+|------|---------|
+| `src/main.py` | Entrypoint: loads config, starts YOLO worker, master controller, web server |
+| `src/master_controller.py` | Master state machine (RE_EVALUATE, STREAM_TRANSITION, ACTIVE_FLOW, …) + Next Active Set Override |
+| `src/serial_handler.py` | UART wrapper + frame parser; no-auto-reset open (`dtr=False`, `rts=False`) |
+| `src/yolo_worker.py` | Per-stream vehicle-count provider (simulated counts for now) |
+| `src/protocol.py` | Command/ACK enums, frame build/parse |
+| `src/config.py` | `ConfigManager`: JSON validation, hot-reload, atomic save |
+| `src/web_server.py` | FastAPI app + `WebServerThread`; `/api/config`, `/api/control/next-set` |
+| `data/config_example.json` | Config template (copy to `data/config.json` to run) |
+| `data/config.json` | Live runtime config (gitignored; created at setup) |
+| `web/dist/` | Frontend SPA build (copied here for serving) |
+| `requirements.txt` | Python dependencies |
+
 ## Stream Model
 
-- **8 streams** (Stream 0-7), renumbered from cloud config order
-- Streams are non-conflicting groups that can run in parallel when allowed by the conflict matrix
+- **8 streams** (Stream 0–7), renumbered from cloud config order
+- Streams are non-conflicting groups that may run in parallel when allowed by the conflict matrix
 - **Staggered start**: all selected non-conflicting streams start at T=0 simultaneously; stagger appears in end times only
-- Conflict matrix is 8x8 bytes where bit N of byte K means Stream K conflicts with Stream N
+- **Equalized green time**: all streams in one phase adopt the highest-priority stream's green time
+- Conflict matrix is 8×8 where `conflict_matrix[i][j] == 1` means stream `i` conflicts with stream `j`
 
 ## Serial Protocol
 
-Frame: `0xAB 0xCD 0xFF <LEN> <CMD> <PAYLOAD...>`
+Frame: `0xAB 0xCD 0xFF <LEN> <CMD> <PAYLOAD...>` (`LEN = 1 + len(payload)`)
 
-**LEN counts the CMD byte plus the payload** (`LEN = 1 + len(payload)`). The slave rejects `LEN == 0`.
-
-### Pi → ESP32
-
-| Hex | Command        | Payload | Description |
-|-----|----------------|---------|-------------|
-| 0x10| CMD_INIT       | `[Y_SEC, R_SEC, MATRIX(8), FB phases...]` | Initialize with yellow/red clearance and conflict matrix |
-| 0x30| CMD_SET_STREAM | `[Stream ID, Target State]` | Set stream state (Green/Red) |
-| 0x40| CMD_HEARTBEAT  | — | Keep-alive (resets slave watchdog) |
-| 0x50| CMD_RESYNC     | — | Recovery/resync |
-
-**CMD_INIT payload:**
-- Byte 0: Y_SEC (Yellow clearance duration in seconds)
-- Byte 1: R_SEC (All-Red clearance duration in seconds)
-- Byte 2-9: MATRIX (8 bytes, Byte 2 = Stream 0 conflicts ... Byte 9 = Stream 7 conflicts)
-- Byte 10+: FB phases — repeating `[MASK, SEC]` pairs for fallback sequence
-
-**Fallback sequence format (config):**
-```json
-"fallback_sequence": [
-  {"active_streams": [0, 1], "duration_s": 30},
-  {"active_streams": [2, 3], "duration_s": 20}
-]
-```
-
-### ESP32 → Pi
-
-| Hex | Command       | Description |
-|-----|---------------|-------------|
-| 0x11| ACK_INIT_OK   | Init acknowledged |
-| 0x31| ACK_TRANSITION| Transition completed |
-| 0xFF| ACK_REJECTED  | Transition rejected |
+| Hex | Command | Payload | Description |
+|-----|---------|---------|-------------|
+| 0x10 | CMD_INIT | `[Y_SEC, R_SEC, MATRIX(8), FB phases...]` | Initialize |
+| 0x30 | CMD_SET_STREAM | `[Stream ID, Target State]` | 0x01=GREEN, 0x00=RED |
+| 0x40 | CMD_HEARTBEAT | — | Keep-alive (resets slave watchdog) |
+| 0x50 | CMD_RESYNC | — | Recovery/resync |
+| 0x11 | ACK_INIT_OK | — | Init acknowledged |
+| 0x31 | ACK_TRANSITION | — | Transition completed |
+| 0xFF | ACK_REJECTED | — | Transition rejected |
 
 ## Master States
 
 ```
 INIT_CLOUD → INIT_HARDWARE → RE_EVALUATE → STREAM_TRANSITION → ACTIVE_FLOW
-                                                              ↖FAULT ↗
-                                                              PREEMPTION
+                                                                ↖FAULT ↗
+                                                                PREEMPTION
 ```
 
-## RE_EVALUATE Algorithm
+## Next Active Set Override
 
-1. Get raw vehicle counts from yolo_worker per stream (`{"S0": {"car": 5, "motorcycle": 12, "truck": 1}}`)
-2. Calculate PCU per stream: `(cars * 1.0) + (motorcycles * 0.3) + (trucks * 2.5)`
-3. Calculate green time: `(PCU / lane_count) * saturation_headway_sec`
-4. Clamp to `[min_green, min_green + max_extra_green]`
-5. Rank streams by priority score: `(queue / lane_count * 1.0) + (max_wait * 0.5)`
-6. Select non-conflicting active set (greedy by priority)
-7. All selected streams start at T=0 simultaneously
+The Web UI can schedule or force the next green stream set via HTTP (no firmware change):
 
-## ACTIVE_FLOW Logic
+- `POST /api/control/next-set` — `{"streams":[0,4],"duration_sec":20,"immediate":false}`
+- `GET /api/control/next-set` — `{"pending": {...}}`
+- `DELETE /api/control/next-set` — cancel queued override
 
-Every 1 second:
-1. Send CMD_HEARTBEAT
-2. For each active stream:
-   - **Expiry check**: if now >= stream.expires_at → send CMD_SET_STREAM(Red), trigger RE_EVALUATE
-   - **Gap-out check**: if now > stream.min_green AND stream.queue == 0 → send CMD_SET_STREAM(Red), trigger RE_EVALUATE
-3. **Periodic check**: if now - last_re_evaluate > re_evaluate_interval_sec → trigger RE_EVALUATE
-4. **Emergency check**: if ambulance_detected → kill conflicting streams, trigger RE_EVALUATE
+When `immediate=true` and streams are green in `ACTIVE_FLOW`, the master immediately sets them to RED, waits the full `y_sec + r_sec` clearance (heartbeat every 1s), then applies the override on the next cycle.
 
 ## Configuration (`data/config.json`)
 
@@ -94,70 +78,74 @@ Every 1 second:
     "max_extra_green": 40,
     "y_sec": 3,
     "conflict_zone_meter": 150,
-    "vehicle_speed_kmh": 10,
+    "vehicle_speed_kmh": 36,
     "saturation_headway_sec": 2.1,
     "re_evaluate_interval_sec": 10,
-    "lanes": [
-        [1, 1, 2],
-        [2, 3, 4],
-        [1, 5, 6],
-        [1, 7, 8]
-    ],
-    "streams": [
-        {"lane_count": 2},
-        {"lane_count": 2},
-        {"lane_count": 2},
-        {"lane_count": 2}
-    ],
-    "conflict_matrix": [
-        [0,0,0,0,1,1,1,1],
-        [0,0,0,0,1,1,1,1],
-        [0,0,0,0,1,1,1,1],
-        [0,0,0,0,1,1,1,1],
-        [1,1,1,1,0,0,0,0],
-        [1,1,1,1,0,0,0,0],
-        [1,1,1,1,0,0,0,0],
-        [1,1,1,1,0,0,0,0]
-    ],
-    "fallback_sequence": [
-        {"active_streams": [0,1,2,3], "duration_s": 30}
-    ],
-    "serial_port": "/dev/ttyUSB0",
+    "lanes": [[0,1],[2,3],[4,5],[6,7]],
+    "streams": [{"lane_count": 2}, ... x8],
+    "conflict_matrix": [[0]*8, ... x8],
+    "fallback_sequence": [{"active_streams":[0,1,2,3],"duration_s":30}],
+    "serial_port": "COM8",
     "baud_rate": 115200,
     "yolo_poll_interval_sec": 2
 }
 ```
 
-Key fields:
-- `streams` - Stream definitions from cloud config (renumbered to 0-7 by master)
-- `conflict_matrix` - 8x8 conflict matrix
-- `y_sec`/`r_sec` - Clearance times (r_sec derived from conflict_zone_meter/vehicle_speed_kmh)
-- `saturation_headway_sec` - Used for green time calculation
-- `re_evaluate_interval_sec` - Periodic re-evaluation interval
-- `fallback_sequence` - Dynamic fallback phases
-- `lanes` - Local lane config used by yolo_worker to map counts
+`r_sec` (all-red clearance) is derived from `conflict_zone_meter / (vehicle_speed_kmh / 3.6)`.
+
+## Installation & OS Permissions
+
+```bash
+# 1. Create venv and install dependencies
+python -m venv .venv
+# Windows:
+.venv\Scripts\activate
+# Linux/macOS:
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# 2. Copy config template
+cp data/config_example.json data/config.json
+# Edit data/config.json (set serial_port, conflict matrix, etc.)
+
+# 3. Serial port access (Linux): add user to dialout
+sudo usermod -a -G dialout $USER
+# Log out and back in for group change to take effect
+
+# 4. Port 80 bind (Linux, if not root): grant CAP_NET_BIND_SERVICE
+sudo setcap 'cap_net_bind_service=+ep' $(which python3)
+# Or use a non-privileged port: WEB_PORT=8080 python src/main.py
+```
 
 ## Running
 
 ```bash
-pip install pyserial
 python src/main.py
 ```
 
-## Project Structure
+The master boots, waits for a valid `data/config.json`, starts the YOLO worker and HTTP API, then runs the state machine. Web server failure (port in use, permission denied) does not stop the controller.
 
+## Deploying the Web Frontend
+
+Build the frontend SPA and copy its output into `web/dist/` so `web_server.py` can serve it:
+
+```bash
+# Example (adjust to your frontend toolchain):
+cd web
+npm run build
+cp -r dist/* ../web/dist/   # or copy the built dist folder to web/dist/
 ```
-src/
-├── main.py              # entrypoint
-├── cli.py               # interactive CLI
-├── master_controller.py # stream-based master controller
-├── serial_handler.py    # serial wrapper + frame parser
-├── yolo_worker.py       # per-stream vehicle count provider
-├── protocol.py          # command/state enums, frame build/parse
-└── config.py            # JSON config manager
-data/
-├── config.json          # live config
-└── config_example.json  # config template
-ref/
-└── architecture-blueprint.md
-```
+
+The SPA fallback serves `index.html` for non-API routes; API routes under `/api/` are handled by FastAPI.
+
+## Endpoint Summary
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/config` | Return live config JSON |
+| POST | `/api/config` | Save + validate config, trigger hot-reload |
+| GET | `/api/control/next-set` | Return pending next-active-set override |
+| POST | `/api/control/next-set` | Schedule/force next green stream set |
+| DELETE | `/api/control/next-set` | Cancel queued override |
+
+See `DOCUMENTATION.md` for full technical reference.

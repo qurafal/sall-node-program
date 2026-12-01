@@ -5,10 +5,6 @@ import time
 from config import ConfigManager
 
 
-prepared_cycle_payload = bytearray()
-payload_lock = threading.Lock()
-
-
 class YoLoWorker:
     def __init__(self, config_mgr: ConfigManager):
         self.config = config_mgr
@@ -40,8 +36,6 @@ class YoLoWorker:
                       f"siklus terakhir: {self.config.errors}")
             return
         data = self.get_stream_counts()
-        with payload_lock:
-            prepared_cycle_payload[:] = b"YOLO:"
         self._last_stream_counts = data
 
     def get_stream_counts(self) -> dict:
