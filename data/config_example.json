@@ -107,5 +107,7 @@
     ],
     "serial_port": "COM8",
     "baud_rate": 115200,
-    "yolo_poll_interval_sec": 2
+    "yolo_poll_interval_sec": 2,
+    "enable_camera_yolo": true,
+    "camera_index": 0
 }

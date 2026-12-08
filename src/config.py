@@ -17,7 +17,7 @@ REQUIRED_KEYS = [
 
 MAX_CYCLE_STEPS = 8
 NUM_STREAMS = 8
-OPTIONAL_ROOT_KEYS = {"_ui_meta", "fallback_sequence", "baud_rate", "web_host", "web_port", "r_sec", "red_sec", "y_sec", "yellow_sec"}
+OPTIONAL_ROOT_KEYS = {"_ui_meta", "fallback_sequence", "baud_rate", "web_host", "web_port", "r_sec", "red_sec", "y_sec", "yellow_sec", "enable_camera_yolo", "camera_index"}
 
 # Nilai durasi dikirim 1 byte (0..255) ke slave. Simpan peringatan yang sudah
 # pernah dicetak supaya tidak spam log setiap kali properti diakses.
@@ -630,6 +630,7 @@ class ConfigManager:
         print(f"Serial Port       : {self.serial_port}")
         print(f"Baud Rate         : {self.baud_rate}")
         print(f"YOLO Poll Interval: {self.yolo_poll_interval_sec} detik")
+        print(f"Camera YOLO       : {'AKTIF' if self.enable_camera_yolo else 'nonaktif'} (index={self.camera_index})")
         print("===============================\n")
 
     @property
@@ -741,3 +742,16 @@ class ConfigManager:
     def yolo_poll_interval_sec(self) -> float:
         with self._lock:
             return float(self.config["yolo_poll_interval_sec"])
+
+    @property
+    def enable_camera_yolo(self) -> bool:
+        with self._lock:
+            return bool(self.config.get("enable_camera_yolo", False))
+
+    @property
+    def camera_index(self) -> int:
+        with self._lock:
+            try:
+                return int(self.config.get("camera_index", 0))
+            except Exception:
+                return 0

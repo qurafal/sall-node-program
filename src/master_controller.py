@@ -555,6 +555,11 @@ class MasterController:
         except Exception as e:
             print(f"[MASTER][WARN] serial open failed: {e}")
             self.serial = None
+        if self.serial is not None and self.yolo_worker is not None and hasattr(self.yolo_worker, "attach_serial"):
+            try:
+                self.yolo_worker.attach_serial(self.serial)
+            except Exception:
+                pass
 
     def _close_serial(self):
         if self.serial is not None:
@@ -563,8 +568,13 @@ class MasterController:
             except Exception:
                 pass
         self.serial = None
+        if self.yolo_worker is not None and hasattr(self.yolo_worker, "detach_serial"):
+            try:
+                self.yolo_worker.detach_serial()
+            except Exception:
+                pass
 
-    def _send(self, cmd, payload=b"", clear_rx=True):
+    def _send(self, cmd, payload=b"", clear_rx=False):
         if self.serial is None:
             raise RuntimeError("serial not connected")
         if clear_rx:

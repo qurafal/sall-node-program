@@ -12,6 +12,27 @@ class Command(IntEnum):
     CMD_RESYNC = 0x50
     CMD_MANUAL_SET = 0x60
     CMD_UTILS = 0x02
+    CMD_CAM_HOME = 0x70   # Raspi->ESP32, payload kosong: homing ke limit switch (pos 0)
+    CMD_CAM_GOTO = 0x71   # Raspi->ESP32, payload 1 byte target_pos 0..7
+    ACK_CAM_DONE = 0x72   # ESP32->Raspi, payload 1 byte current_pos 0..7
+    ACK_CAM_ERROR = 0x73  # ESP32->Raspi, payload 1 byte error_code
+
+
+class CamErrorCode(IntEnum):
+    NOT_HOMED = 0x01
+    BUSY = 0x02
+    BAD_TARGET = 0x03
+    TIMEOUT = 0x04
+    STALL = 0x05
+    WRONG_WAY = 0x06
+    LIMIT_MISS = 0x07
+
+
+def decode_cam_error(code: int) -> str:
+    try:
+        return CamErrorCode(code).name
+    except Exception:
+        return f"UNKNOWN(0x{int(code) & 0xFF:02X})"
 
 
 class MasterState(str, Enum):

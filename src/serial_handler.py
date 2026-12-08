@@ -4,7 +4,7 @@ import sys
 
 import serial
 
-from protocol import HEADER_BYTES, build_frame, parse_stream
+from protocol import HEADER_BYTES, Command, build_frame, parse_stream
 
 try:
     import termios
@@ -20,6 +20,8 @@ class SerialHandler:
         self.config = config_mgr
         self._buffer = bytearray()
         self._write_lock = threading.Lock()
+        self._cam_listeners = []
+        self._cam_lock = threading.Lock()
         self.serial = None
         self._open()
 
@@ -87,6 +89,24 @@ class SerialHandler:
     def is_open(self) -> bool:
         return self.serial is not None and self.serial.is_open
 
+    def register_camera_listener(self, cb):
+        """Daftarkan callback ``cb(cmd:int, payload:bytes)`` untuk ACK kamera.
+
+        Listener dipanggil setiap kali ``read_frames()`` menerima ``ACK_CAM_DONE``
+        atau ``ACK_CAM_ERROR``. Frame kamera tidak diteruskan ke MasterController.
+        """
+        with self._cam_lock:
+            self._cam_listeners.append(cb)
+
+    def _dispatch_camera(self, cmd: int, payload: bytes):
+        with self._cam_lock:
+            listeners = list(self._cam_listeners)
+        for cb in listeners:
+            try:
+                cb(cmd, payload)
+            except Exception:
+                pass
+
     def read_frames(self):
         if self.serial is None:
             return []
@@ -95,7 +115,13 @@ class SerialHandler:
             self._buffer.extend(data)
         frames = parse_stream(self._buffer)
         self._compact_buffer()
-        return frames
+        result = []
+        for cmd, payload in frames:
+            if cmd in (Command.ACK_CAM_DONE, Command.ACK_CAM_ERROR):
+                self._dispatch_camera(cmd, payload)
+                continue
+            result.append((cmd, payload))
+        return result
 
     def _compact_buffer(self):
         buf = self._buffer

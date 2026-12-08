@@ -21,8 +21,8 @@ Raspberry Pi (master Node) + ESP32-S3 (slave) adaptive traffic-light controller.
 | `src/main.py` | Entrypoint: loads config, starts YOLO worker, master controller, web server |
 | `src/master_controller.py` | Master state machine (RE_EVALUATE, STREAM_TRANSITION, ACTIVE_FLOW, …) + Next Active Set Override |
 | `src/serial_handler.py` | UART wrapper + frame parser; no-auto-reset open (`dtr=False`, `rts=False`) |
-| `src/yolo_worker.py` | Per-stream vehicle-count provider (simulated counts for now) |
-| `src/protocol.py` | Command/ACK enums, frame build/parse |
+| `src/yolo_worker.py` | Per-stream vehicle-count provider: dummy/random legacy mode OR camera-based YOLO pipeline (motor sweep + inferFrame) |
+| `src/protocol.py` | Command/ACK enums, frame build/parse; includes camera commands `CMD_CAM_HOME/GOTO`, `ACK_CAM_DONE/ERROR` |
 | `src/config.py` | `ConfigManager`: JSON validation, hot-reload, atomic save |
 | `src/web_server.py` | FastAPI app + `WebServerThread`; `/api/config`, `/api/control/next-set` |
 | `data/config_example.json` | Config template (copy to `data/config.json` to run) |
@@ -48,6 +48,10 @@ Frame: `0xAB 0xCD 0xFF <LEN> <CMD> <PAYLOAD...>` (`LEN = 1 + len(payload)`)
 | 0x30 | CMD_SET_STREAM | `[Stream ID, Target State]` | 0x01=GREEN, 0x00=RED |
 | 0x40 | CMD_HEARTBEAT | — | Keep-alive (resets slave watchdog) |
 | 0x50 | CMD_RESYNC | — | Recovery/resync |
+| 0x70 | CMD_CAM_HOME | — | Homing kamera ke limit switch (pos 0) |
+| 0x71 | CMD_CAM_GOTO | `[target_pos 0..7]` | Gerak kamera ke posisi target |
+| 0x72 | ACK_CAM_DONE | `[current_pos]` | Kamera selesai bergerak |
+| 0x73 | ACK_CAM_ERROR | `[error_code]` | Error motor kamera (0x01–0x07) |
 | 0x11 | ACK_INIT_OK | — | Init acknowledged |
 | 0x31 | ACK_TRANSITION | — | Transition completed |
 | 0xFF | ACK_REJECTED | — | Transition rejected |
@@ -87,7 +91,9 @@ When `immediate=true` and streams are green in `ACTIVE_FLOW`, the master immedia
     "fallback_sequence": [{"active_streams":[0,1,2,3],"duration_s":30}],
     "serial_port": "COM8",
     "baud_rate": 115200,
-    "yolo_poll_interval_sec": 2
+    "yolo_poll_interval_sec": 2,
+    "enable_camera_yolo": true,
+    "camera_index": 0
 }
 ```
 

@@ -54,6 +54,7 @@ Semua akses baca/tulis ke state bersama dilindungi dengan lock:
 - `MasterController._lock = threading.Lock()` — melindungi `_forced_next_set` (Next Active Set Override).
 - `MasterController._reload_lock = threading.Lock()` — melindungi `_pending_config_reload` (hot-reload).
 - `SerialHandler._write_lock = threading.Lock()` — melindungi tulisan serial (write + flush).
+- `SerialHandler._cam_lock = threading.Lock()` — melindungi daftar listener kamera (ACK_CAM_DONE/ERROR demux ke YoLoWorker).
 
 `cli.py` tidak ada di repositori ini (tidak ada CLI terpisah; konfigurasi melalui `/api/config` dan berkas `data/config.json`).
 
@@ -152,6 +153,11 @@ Slave menolak `LEN == 0` atau `LEN > 64`. Parser stateful hanya mengonsumsi byte
 | 0xFF | Slave→Pi | ACK_REJECTED | — | Transisi ditolak (conflict / SID tidak valid / state tidak valid) |
 | 0x40 | Pi→Slave | CMD_HEARTBEAT | — | Keep-alive (reset watchdog 5s) |
 | 0x50 | Pi→Slave | CMD_RESYNC | — | Pemulihan / resync |
+| 0x70 | Pi→Slave | CMD_CAM_HOME | — | Homing kamera ke limit switch (pos 0) |
+| 0x71 | Pi→Slave | CMD_CAM_GOTO | `[target_pos 0..7]` | Gerak kamera ke posisi target |
+| 0x72 | Slave→Pi | ACK_CAM_DONE | `[current_pos]` | Kamera selesai bergerak |
+| 0x73 | Slave→Pi | ACK_CAM_ERROR | `[error_code]` | Error motor kamera (0x01–0x07) |
+| 0x01–0x07 | — | CamErrorCode | — | NOT_HOMED, BUSY, BAD_TARGET, TIMEOUT, STALL, WRONG_WAY, LIMIT_MISS |
 
 ### 3.3 Payload CMD_INIT
 
@@ -194,6 +200,8 @@ Slave menolak `LEN == 0` atau `LEN > 64`. Parser stateful hanya mengonsumsi byte
 | `saturation_headway_sec` | float | Ya | Headway saturasi per lane (detik) |
 | `re_evaluate_interval_sec` | float | Ya | Interval re-evaluasi periodik (detik) |
 | `yolo_poll_interval_sec` | float | Ya | Interval polling YOLO (detik) |
+| `enable_camera_yolo` | bool | Tidak | Aktifkan mode kamera (default False) |
+| `camera_index` | int | Tidak | Index kamera OpenCV (default 0) |
 | `lanes` | list[list[int]] | Ya | Grup lane: `[stream_id, ...]` per entri, 1–8 entri |
 | `streams` | list[dict] | Ya | 1–8 entri, masing-masing butuh `lane_count` > 0 |
 | `conflict_matrix` | list[list[int]] | Ya | Matriks 8×8 (0/1), simetris disarankan |
@@ -311,10 +319,18 @@ Batalkan override yang masih mengantre.
 ### 6.1 Pemetaan Deteksi ke Streams / Lanes
 
 `yolo_worker.get_stream_counts()`:
-- Baca `config.lanes_info` (dari `lanes` config) untuk kumpulkan semua stream ID terlibat.
-- Fallback ke `config.lanes` (dict stream_id → count) jika `lanes_info` kosong.
-- Untuk setiap stream: hitungan acak (simulasi) `{"car": 0–15, "motorcycle": 0–30, "truck": 0–3}` dengan probabilitas 20% kosong.
-- Hasil dikunci `payload_lock` (module-level di `_tick`, meskipun saat ini tidak dibaca oleh komponen lain).
+
+- **Mode legacy (default, `enable_camera_yolo=false`):** baca `config.lanes_info`, kumpulkan stream ID, hasilkan hitungan acak `{"car": 0–15, "motorcycle": 0–30, "truck": 0–3}` (prob. 20% kosong). Snapshot disimpan di `_last_stream_counts`.
+- **Mode kamera (`enable_camera_yolo=true`):**
+  - Lazy import `cv2`; jika gagal atau `cap` gagal dibuka → fallback dummy (counts acak tetap diproduksi, sistem tetap boot).
+  - `_camera_positions(lanes_info)` mengambil `streams[0]` tiap entri → daftar posisi motor yang dikunjungi (mis. `[0,2,4,6]`).
+  - `_streams_for_pos(lanes_info, pos)` mengumpulkan semua `streams` dari entri yang `streams[0]==pos` (mis. pos 0 → `[0,1]`).
+  - Satu capture per posisi di-fan-out ke semua stream yang berbagi posisi itu.
+  - `inferFrame(frame)` mengembalikan `(motor, car, truck)` (placeholder; integrasi model YOLO nyata di luar lingkup).
+  - Snapshot thread-safe di bawah `_counts_lock`; `get_stream_counts()` mengembalikan copy snapshot.
+  - Siklus: `CMD_CAM_HOME` (homing), lalu loop `CMD_CAM_GOTO(target)` → tunggu `ACK_CAM_DONE/ERROR` (timeout 3s) → settle 0,15s + grab → infer → update snapshot → lanjut posisi berikutnya.
+  - Recovery per `ACK_CAM_ERROR`: `NOT_HOMED`→re-home; `BUSY`→sleep 0,25s tanpa re-home; `BAD_TARGET`/`TIMEOUT`/`STALL`/`WRONG_WAY`/`LIMIT_MISS`/`UNKNOWN`→cooldown + re-home. Loop tetap hidup.
+  - Toggle `enable_camera_yolo` ke false saat runtime → release capture, masuk legacy.
 
 ### 6.2 Perhitungan PCU & Durasi Hijau (`re_evaluate`)
 
