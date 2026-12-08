@@ -23,6 +23,8 @@ class SerialHandler:
         self._cam_listeners = []
         self._cam_lock = threading.Lock()
         self.serial = None
+        # Ter-set setelah port berhasil dibuka (dan pembaca RX siap); thread-safe.
+        self._connected_event = threading.Event()
         self._open()
 
     def _disable_hupcl_posix(self):
@@ -70,6 +72,8 @@ class SerialHandler:
             self.serial.reset_input_buffer()
         except Exception:
             pass
+        # Port terbuka dan buffer bersih: tandai siap terhubung (thread-safe).
+        self._connected_event.set()
 
     def clear_rx_buffer(self):
         """Buang byte serial yang belum terbaca + buffer frame internal.
@@ -88,6 +92,10 @@ class SerialHandler:
     @property
     def is_open(self) -> bool:
         return self.serial is not None and self.serial.is_open
+
+    def is_connected(self) -> bool:
+        """Thread-safe: True hanya setelah port berhasil dibuka dan siap baca."""
+        return self._connected_event.is_set() and self.is_open
 
     def register_camera_listener(self, cb):
         """Daftarkan callback ``cb(cmd:int, payload:bytes)`` untuk ACK kamera.
@@ -158,4 +166,5 @@ class SerialHandler:
             pass
         self.serial = None
         self._buffer.clear()
+        self._connected_event.clear()
 

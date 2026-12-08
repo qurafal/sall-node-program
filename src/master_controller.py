@@ -19,6 +19,9 @@ from protocol import (
 POLL_INTERVAL_SEC = 0.02
 RECONNECT_DELAY_SEC = 2.0
 
+# Default-off: set True to enable raw serial TX/RX byte dumps for debugging.
+DEBUG_SERIAL = False
+
 # Clearance guard margin to absorb OS scheduling / ESP32 millis() drift so the slave
 # is guaranteed to have reached DISABLED_RED before Fase 2 (GREEN) begins.
 CLEARANCE_GUARD_SEC = 0.15
@@ -582,7 +585,7 @@ class MasterController:
             if callable(clear):
                 clear()
         # Audit log: exact outgoing wire bytes for CMD_INIT / CMD_SET_STREAM.
-        if cmd in (Command.CMD_INIT, Command.CMD_SET_STREAM):
+        if DEBUG_SERIAL and cmd in (Command.CMD_INIT, Command.CMD_SET_STREAM):
             frame = build_frame(cmd, payload)
             cmd_name = "CMD_INIT" if cmd == Command.CMD_INIT else "CMD_SET_STREAM"
             print(f"[MASTER][TX] {cmd_name} frame[{len(frame)}]={frame.hex(' ')} "
@@ -628,10 +631,8 @@ class MasterController:
                 return AckStatus.ERROR
             for cmd, payload in frames:
                 if cmd == ack_cmd:
-                    print(f"[MASTER][RX] ACK cmd=0x{cmd:02X} frame={build_frame(cmd, payload).hex(' ')}")
                     return AckStatus.MATCHED
                 if cmd == Command.ACK_REJECTED:
-                    print(f"[MASTER][RX] ACK_REJECTED frame={build_frame(cmd, payload).hex(' ')}")
                     return AckStatus.REJECTED
             if deadline is not None and time.time() > deadline:
                 return AckStatus.TIMEOUT
@@ -656,10 +657,8 @@ class MasterController:
                 return AckStatus.ERROR
             for cmd, payload in frames:
                 if cmd == ack_cmd:
-                    print(f"[MASTER][RX] ACK cmd=0x{cmd:02X} frame={build_frame(cmd, payload).hex(' ')}")
                     return AckStatus.MATCHED
                 if cmd == Command.ACK_REJECTED:
-                    print(f"[MASTER][RX] ACK_REJECTED frame={build_frame(cmd, payload).hex(' ')}")
                     return AckStatus.REJECTED
             if deadline is not None and time.time() > deadline:
                 return AckStatus.TIMEOUT
