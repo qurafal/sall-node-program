@@ -824,9 +824,28 @@ class MasterController:
                 now = time.time()
 
                 # Process mode change requests
+                # Process resync request
                 with self._lock:
-                    requested_mode = self._requested_mode
-                    self._requested_mode = None
+                    if self._requested_resync:
+                        self._requested_resync = False
+                        if self.state in (MasterState.MANUAL, MasterState.PREEMPTION):
+                            try:
+                                r_sec = int(self.config.red_sec)
+                            except Exception:
+                                r_sec = 0
+                            if self._exit_manual_mode(r_sec):
+                                self._preempt_streams = []
+                                self._preempt_duration_sec = None
+                                self._preempt_phase = "IDLE"
+                                self._enter(MasterState.RE_EVALUATE)
+                            else:
+                                print("[MASTER][ERR] Manual exit failed, staying in current state")
+                        else:
+                            try:
+                                self._send(Command.CMD_RESYNC)
+                                print("[MASTER] RESYNC sent")
+                            except Exception as e:
+                                print(f"[MASTER][ERR] RESYNC: {e}")
                 
                 if requested_mode == "MANUAL" and self.state != MasterState.MANUAL:
                     if self.state in (MasterState.RE_EVALUATE, MasterState.STREAM_TRANSITION, MasterState.ACTIVE_FLOW, MasterState.PREEMPTION):

@@ -115,9 +115,9 @@ def create_app(config_mgr, controller=None, command_processor=None):
                     "message": "Config saved but reload trigger failed",
                     "warning": str(e),
                 })
+        await manager.broadcast({"type": "config", "data": config_mgr.get_config_snapshot()})
         return JSONResponse(status_code=200, content={"status": "ok", "message": "Config saved and reload triggered"})
 
-    # ---------- Next Active Set Override (preserved from WebServerThread) ----------
     def _ctrl():
         if controller is None or not hasattr(controller, "set_next_active_set"):
             return None
@@ -133,7 +133,7 @@ def create_app(config_mgr, controller=None, command_processor=None):
         except Exception:
             return JSONResponse(status_code=400, content={"status": "error", "errors": ["Payload harus berupa JSON valid."]})
         if not isinstance(payload, dict):
-            return JSONResponse(status_code=400, content={"status": "error", "errors": ["Payload harus berupa objek JSON."]})
+            return JSONResponse(status_code=400, content={"status": "error", "errors": ["Payload konfigurasi harus berupa objek JSON."]})
 
         errors = []
         streams = payload.get("streams")
@@ -212,10 +212,7 @@ def create_app(config_mgr, controller=None, command_processor=None):
         cleared = ctrl.clear_next_active_set()
         return JSONResponse(status_code=200, content={"status": "ok", "cleared": cleared})
 
-    # ---------- New Manual Mode Endpoints ----------
     def _cp():
-        if command_processor is None:
-            return None
         return command_processor
 
     @app.post("/api/mode")
@@ -348,21 +345,34 @@ def create_app(config_mgr, controller=None, command_processor=None):
     async def websocket_endpoint(websocket: WebSocket):
         await manager.connect(websocket)
         try:
+            # Kirim config & telemetry awal begitu dashboard terhubung
+            if config_mgr is not None and hasattr(config_mgr, "get_config_snapshot"):
+                await websocket.send_json({"type": "config", "data": config_mgr.get_config_snapshot()})
+            if controller is not None and hasattr(controller, "get_telemetry_snapshot"):
+                await websocket.send_json({"type": "telemetry", **controller.get_telemetry_snapshot()})
+
             while True:
                 data = await websocket.receive_json()
+                if not isinstance(data, dict):
+                    continue
                 action = data.get("action")
+                request_id = data.get("request_id")
                 if action:
                     cp = _cp()
                     if cp:
                         result = cp.process_command(action, data)
-                        await websocket.send_json({"type": "response", "action": action, **result})
+                        resp = {"type": "response", "action": action, **result}
+                        if request_id is not None:
+                            resp["request_id"] = request_id
+                        await websocket.send_json(resp)
+                        if action == "UPDATE_CONFIG" and result.get("ok"):
+                            await manager.broadcast({"type": "config", "data": result.get("data")})
         except WebSocketDisconnect:
             manager.disconnect(websocket)
         except Exception as e:
             manager.disconnect(websocket)
             print(f"[WEB][WS] Error: {e}")
 
-    # Background telemetry broadcast
     async def telemetry_broadcast():
         while True:
             await asyncio.sleep(0.25)
@@ -377,8 +387,12 @@ def create_app(config_mgr, controller=None, command_processor=None):
     async def startup_event():
         asyncio.create_task(telemetry_broadcast())
 
-    # Serve SPA from web/dist if present
-    dist_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'web', 'dist'))
+    # Serve SPA dari /home/rahmat/matkul-proyek-telematika/dist atau ../web/dist
+    candidate_dists = [
+        "/home/rahmat/matkul-proyek-telematika/dist",
+        os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'web', 'dist')),
+    ]
+    dist_dir = next((d for d in candidate_dists if os.path.isdir(d)), candidate_dists[0])
     index_path = os.path.join(dist_dir, 'index.html')
 
     if os.path.isdir(dist_dir):
@@ -407,7 +421,7 @@ def create_app(config_mgr, controller=None, command_processor=None):
 
 
 class WebBridge:
-    def __init__(self, config_mgr, controller=None, command_processor=None, host='127.0.0.1', port=8000):
+    def __init__(self, config_mgr, controller=None, command_processor=None, host='0.0.0.0', port=8000):
         self.config_mgr = config_mgr
         self.controller = controller
         self.command_processor = command_processor

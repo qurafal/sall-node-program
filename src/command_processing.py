@@ -223,15 +223,21 @@ class CommandProcessor:
 
     def _cmd_update_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
+            raw_cfg = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+            clean_cfg = {k: v for k, v in raw_cfg.items() if k not in ("action", "request_id")}
             target_path = getattr(self.master.config, "config_path", None)
-            ok, errors = self.master.config.save_config(payload, target_path)
+            ok, errors = self.master.config.save_config(clean_cfg, target_path)
             if not ok:
                 return {"ok": False, "message": "Config validation failed", "data": {"errors": errors}}
-            
+
             if hasattr(self.master, "request_config_reload"):
                 self.master.request_config_reload()
-            
-            return {"ok": True, "message": "Config saved and reload triggered", "data": None}
+
+            return {
+                "ok": True,
+                "message": "Config saved and reload triggered",
+                "data": self.master.config.get_config_snapshot(),
+            }
         except Exception as e:
             return {"ok": False, "message": f"Failed to update config: {e}", "data": None}
 
