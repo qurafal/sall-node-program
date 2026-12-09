@@ -14,7 +14,7 @@ DEVICE = "cpu"
 
 # Kamera / YOLO (didefinisikan di kode, bukan dari config.json)
 ENABLE_CAMERA_YOLO = True
-CAMERA_INDEX = 2
+CAMERA_INDEX = 0
 
 CLASS_MOTORCYCLE = 0
 CLASS_CAR = 1

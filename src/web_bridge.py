@@ -341,11 +341,9 @@ def create_app(config_mgr, controller=None, command_processor=None):
         return JSONResponse(status_code=200 if result["ok"] else 500, content=result)
 
     # ---------- WebSocket ----------
-    @app.websocket("/ws")
-    async def websocket_endpoint(websocket: WebSocket):
+    async def _handle_ws(websocket: WebSocket):
         await manager.connect(websocket)
         try:
-            # Kirim config & telemetry awal begitu dashboard terhubung
             if config_mgr is not None and hasattr(config_mgr, "get_config_snapshot"):
                 await websocket.send_json({"type": "config", "data": config_mgr.get_config_snapshot()})
             if controller is not None and hasattr(controller, "get_telemetry_snapshot"):
@@ -372,6 +370,18 @@ def create_app(config_mgr, controller=None, command_processor=None):
         except Exception as e:
             manager.disconnect(websocket)
             print(f"[WEB][WS] Error: {e}")
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(websocket: WebSocket):
+        await _handle_ws(websocket)
+
+    @app.websocket("/ws/")
+    async def websocket_endpoint_slash(websocket: WebSocket):
+        await _handle_ws(websocket)
+
+    @app.websocket("/")
+    async def websocket_endpoint_root(websocket: WebSocket):
+        await _handle_ws(websocket)
 
     async def telemetry_broadcast():
         while True:
