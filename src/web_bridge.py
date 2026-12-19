@@ -59,11 +59,20 @@ class ConnectionManager:
     async def broadcast(self, message: dict):
         with self._lock:
             connections = list(self.active_connections)
-        for connection in connections:
+        if not connections:
+            return
+
+        async def _send_one(conn: WebSocket):
             try:
-                await connection.send_json(message)
+                await asyncio.wait_for(conn.send_json(message), timeout=1.5)
             except Exception:
-                self.disconnect(connection)
+                self.disconnect(conn)
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
+
+        await asyncio.gather(*(_send_one(c) for c in connections), return_exceptions=True)
 
 
 def create_app(config_mgr, controller=None, command_processor=None):
@@ -339,6 +348,12 @@ def create_app(config_mgr, controller=None, command_processor=None):
             payload = {}
         result = cp.process_command("GET_LOGS", payload)
         return JSONResponse(status_code=200 if result["ok"] else 500, content=result)
+    @app.get("/api/cameras")
+    async def get_cameras():
+        yolo = getattr(controller, "yolo_worker", None) if controller is not None else None
+        if yolo is None or not hasattr(yolo, "get_camera_snapshots"):
+            return JSONResponse(status_code=200, content={"ok": True, "data": {}})
+        return JSONResponse(status_code=200, content={"ok": True, "data": yolo.get_camera_snapshots()})
 
     # ---------- WebSocket ----------
     async def _handle_ws(websocket: WebSocket):
@@ -348,6 +363,10 @@ def create_app(config_mgr, controller=None, command_processor=None):
                 await websocket.send_json({"type": "config", "data": config_mgr.get_config_snapshot()})
             if controller is not None and hasattr(controller, "get_telemetry_snapshot"):
                 await websocket.send_json({"type": "telemetry", **controller.get_telemetry_snapshot()})
+            yolo = getattr(controller, "yolo_worker", None) if controller is not None else None
+            if yolo is not None and hasattr(yolo, "get_camera_snapshots"):
+                for snap in yolo.get_camera_snapshots().values():
+                    await websocket.send_json(snap)
 
             while True:
                 data = await websocket.receive_json()
@@ -384,14 +403,26 @@ def create_app(config_mgr, controller=None, command_processor=None):
         await _handle_ws(websocket)
 
     async def telemetry_broadcast():
+        last_cam_ts = {}
         while True:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.5)
             if controller and hasattr(controller, "get_telemetry_snapshot"):
                 try:
                     snapshot = controller.get_telemetry_snapshot()
                     await manager.broadcast({"type": "telemetry", **snapshot})
                 except Exception as e:
                     print(f"[WEB][WS] Broadcast error: {e}")
+            yolo = getattr(controller, "yolo_worker", None) if controller is not None else None
+            if yolo is not None and hasattr(yolo, "get_camera_snapshots"):
+                try:
+                    snaps = yolo.get_camera_snapshots()
+                    for dir_key, snap in snaps.items():
+                        ts = snap.get("ts")
+                        if ts and last_cam_ts.get(dir_key) != ts:
+                            last_cam_ts[dir_key] = ts
+                            await manager.broadcast(snap)
+                except Exception as e:
+                    print(f"[WEB][WS] Camera broadcast error: {e}")
 
     @app.on_event("startup")
     async def startup_event():

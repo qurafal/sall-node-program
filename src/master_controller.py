@@ -48,6 +48,8 @@ class MasterController:
         self._serial_factory = serial_handler_factory
         self.yolo_worker = yolo_worker
         self.command_processor = command_processor
+        if self.yolo_worker is not None and hasattr(self.yolo_worker, "set_emergency_callback"):
+            self.yolo_worker.set_emergency_callback(self._on_emergency_detected)
         self.state = MasterState.INIT_CLOUD
         self._running = True
         self._lock = threading.Lock()
@@ -119,6 +121,12 @@ class MasterController:
         self._activity_logs.append(f"[{timestamp}] {msg}")
         if len(self._activity_logs) > self._max_logs:
             self._activity_logs = self._activity_logs[-self._max_logs:]
+
+    def _on_emergency_detected(self, streams):
+        print(f"[MASTER][EMERGENCY] Kendaraan darurat terdeteksi pada {[f'S{s}' for s in streams]}!")
+        with self._lock:
+            self._log_activity(f"Emergency vehicle on {[f'S{s}' for s in streams]}")
+        self.ambulance_detected = True
 
     def _update_lamp_color(self, stream_id: int, color: str):
         if 0 <= stream_id <= 7:
@@ -465,14 +473,27 @@ class MasterController:
         except Exception:
             headway = 2.1
 
+        now_t = time.time()
+        last_t = getattr(self, "_last_wait_update", now_t)
+        dt = max(1.0, now_t - last_t)
+        self._last_wait_update = now_t
+        prev_active_set = set(self._prev_active_before_transition)
+
         for sid in self.streams:
             s = self.streams[sid]
-            counts = stream_counts.get(f"S{sid}", {"car": 0, "motorcycle": 0, "truck": 0})
+            counts = stream_counts.get(f"S{sid}", {"car": 0, "motorcycle": 0, "truck": 0, "emergency": 0})
+            emg = int(counts.get("emergency", 0))
             pcu = (counts.get("car", 0) * 1.0
                    + counts.get("motorcycle", 0) * 0.3
-                   + counts.get("truck", 0) * 2.5)
+                   + counts.get("truck", 0) * 2.5
+                   + emg * 5.0)
             lane_count = max(1, self.stream_lane_count.get(sid, s.get("lane_count", 1)))
             s["queue"] = pcu
+            s["emergency"] = emg
+            if sid in prev_active_set:
+                s["max_wait"] = 0.0
+            else:
+                s["max_wait"] = float(s.get("max_wait", 0.0)) + dt
             green_t = (pcu / lane_count) * headway
             s["green_time"] = max(min_g, min(min_g + max_extra, green_t))
 
@@ -1162,6 +1183,8 @@ class MasterController:
                     active_now = set(self.active_set)
                     for sid in range(8):
                         self._update_lamp_color(sid, "GREEN" if sid in active_now else "RED")
+                    if self.yolo_worker is not None and hasattr(self.yolo_worker, "notify_phase_change"):
+                        self.yolo_worker.notify_phase_change(list(self.active_set))
                     self._enter(MasterState.ACTIVE_FLOW)
                     self._last_heartbeat = time.time()
                     self._last_re_evaluate = time.time()
@@ -1459,6 +1482,7 @@ class MasterController:
                     clearance_remaining = 0.0
             
             return {
+                "ts": time.time(),
                 "master_state": self.state.value,
                 "is_transitioning": self.state in (MasterState.STREAM_TRANSITION, MasterState.PREEMPTION),
                 "clearance_remaining_sec": round(clearance_remaining, 1),
