@@ -16,7 +16,7 @@ from yolo_worker import YoLoWorker
 from command_processing import CommandProcessor
 from web_bridge import WebBridge
 
-PREVIEW_WINDOW_NAME = "SIGAP-LALIN YOLO Preview"
+PREVIEW_WINDOW_NAME = "SALLL"
 
 # Batas waktu menunggu SerialHandler siap (port terbuka + reader siap) sebelum
 # hardware dimulai dan perintah kamera dikirim.
@@ -24,7 +24,7 @@ SERIAL_CONNECT_TIMEOUT_SEC = 10.0
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SIGAP-LALIN Traffic Light Node")
+    parser = argparse.ArgumentParser(description="SALLL")
     parser.add_argument(
         "--preview",
         action="store_true",
