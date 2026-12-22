@@ -32,6 +32,10 @@ TRANSITION_RETRY_INTERVAL_SEC = 0.2
 # After this many consecutive failed transition cycles, escalate to FAULT.
 TRANSITION_MAX_CONSECUTIVE_FAILURES = 2
 
+# Emergency preemption configuration
+EMERGENCY_PREEMPT_DURATION_SEC = 15
+EMERGENCY_COOLDOWN_SEC = 15.0
+
 
 class AckStatus(Enum):
     MATCHED = "matched"
@@ -101,6 +105,7 @@ class MasterController:
         # --- Manual / Preemption / Test Lamps state ---
         self._requested_mode: str | None = None  # "AUTO" or "MANUAL"
         self._requested_preemption: dict | None = None  # {"streams": [], "duration_sec": int|None}
+        self._emergency_cooldown: dict[tuple[int, ...], float] = {}  # target_key -> last_trigger_time
         self._requested_resync = False
         self._preempt_streams: list[int] = []
         self._preempt_duration_sec: int | None = None
@@ -125,10 +130,72 @@ class MasterController:
             self._activity_logs = self._activity_logs[-self._max_logs:]
 
     def _on_emergency_detected(self, streams):
-        print(f"[MASTER][EMERGENCY] Kendaraan darurat terdeteksi pada {[f'S{s}' for s in streams]}!")
-        with self._lock:
-            self._log_activity(f"Emergency vehicle on {[f'S{s}' for s in streams]}")
-        self.ambulance_detected = True
+        if not streams:
+            print("[MASTER][EMERGENCY] Trigger diabaikan: streams kosong", flush=True)
+            return
+
+        # State guard: tidak boleh memicu preemption dari state ini
+        forbidden = (
+            MasterState.MANUAL,
+            MasterState.INIT_CLOUD,
+            MasterState.INIT_HARDWARE,
+            MasterState.FAULT,
+            MasterState.PREEMPTION,
+        )
+        if self.state in forbidden:
+            print(
+                f"[MASTER][EMERGENCY] Trigger diabaikan (state guard): state={self.state.value}, "
+                f"streams={[f'S{s}' for s in streams]}",
+                flush=True,
+            )
+            return
+
+        # Cooldown per kombinasi stream target
+        now = time.monotonic()
+        target_key = tuple(sorted(set(int(s) for s in streams)))
+        last = self._emergency_cooldown.get(target_key, 0.0)
+        if now - last < EMERGENCY_COOLDOWN_SEC:
+            print(
+                f"[MASTER][EMERGENCY] Trigger diabaikan (cooldown): streams={[f'S{s}' for s in target_key]} "
+                f"sisa {EMERGENCY_COOLDOWN_SEC - (now - last):.1f}s",
+                flush=True,
+            )
+            return
+
+        # Conflict filter: hapus stream yang saling konflik dalam satu set preemption
+        filtered = []
+        for sid in target_key:
+            conflict = False
+            for other in filtered:
+                if 0 <= sid < 8 and 0 <= other < 8:
+                    if self.conflict_matrix[sid][other] or self.conflict_matrix[other][sid]:
+                        conflict = True
+                        break
+            if conflict:
+                print(
+                    f"[MASTER][EMERGENCY] Stream S{sid} difilter (konflik) dari preemption set",
+                    flush=True,
+                )
+            else:
+                filtered.append(sid)
+
+        if not filtered:
+            print(
+                f"[MASTER][EMERGENCY] Trigger diabaikan (conflict filter): semua stream konflik, "
+                f"streams={[f'S{s}' for s in target_key]}",
+                flush=True,
+            )
+            return
+
+        # Tulis cooldown hanya saat benar-benar request preemption
+        self._emergency_cooldown[target_key] = now
+
+        print(
+            f"[MASTER][EMERGENCY] Kendaraan darurat terkonfirmasi pada {[f'S{s}' for s in filtered]} "
+            f"-> memicu preemption",
+            flush=True,
+        )
+        self.trigger_preemption(filtered, EMERGENCY_PREEMPT_DURATION_SEC)
 
     def _update_lamp_color(self, stream_id: int, color: str):
         if 0 <= stream_id <= 7:
@@ -899,6 +966,7 @@ class MasterController:
                     self._preempt_duration_sec = requested_preempt.get("duration_sec")
                     self._preempt_start_time = now
                     self._preempt_phase = "CLEARING"
+                    self.ambulance_detected = False
                     if self.state != MasterState.PREEMPTION:
                         self._enter(MasterState.PREEMPTION)
 
@@ -1381,6 +1449,7 @@ class MasterController:
                             self._preempt_streams = []
                             self._preempt_duration_sec = None
                             self._preempt_phase = "IDLE"
+                            self.ambulance_detected = False
                             self._enter(MasterState.RE_EVALUATE)
                         else:
                             print("[MASTER][ERR] Preemption exit failed, staying in PREEMPTION")
@@ -1412,8 +1481,14 @@ class MasterController:
         self._close_serial()
 
     # public hooks
-    def trigger_preemption(self):
-        self._enter(MasterState.PREEMPTION)
+    def trigger_preemption(self, streams: list[int], duration_sec: int | None = None):
+        # Hanya tulis pending request (dilindungi lock). Eksekusi perpindahan ke
+        # PREEMPTION dilakukan oleh loop utama run() pada iterasi berikutnya.
+        with self._lock:
+            self._requested_preemption = {
+                "streams": list(streams),
+                "duration_sec": duration_sec,
+            }
 
     def set_next_active_set(self, streams: list[int], duration_sec: int | None = None, immediate: bool = False) -> dict:
         payload = {

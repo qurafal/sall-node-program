@@ -27,6 +27,9 @@ CLASS_CAR = 1
 CLASS_BIG_VEHICLE = 2
 CLASS_EMERGENCY = 3
 
+EMERGENCY_CONF_THRESHOLD = 0.30
+CAM_SCAN_INTERVAL_SEC = 0.5
+
 CLASS_NAMES = {
     CLASS_MOTORCYCLE: "motorcycle",
     CLASS_CAR: "car",
@@ -45,17 +48,20 @@ _model = None
 _model_lock = threading.Lock()
 
 
+_CLASS_NAME_MAP = {
+    "motorcycle": CLASS_MOTORCYCLE,
+    "car": CLASS_CAR,
+    "bus": CLASS_BIG_VEHICLE,
+    "truck": CLASS_BIG_VEHICLE,
+    "ambulance": CLASS_EMERGENCY,
+    "firetruck": CLASS_EMERGENCY,
+    "police": CLASS_EMERGENCY,
+}
+
+
 def _map_class_name(raw_name: str):
-    name = str(raw_name).strip().lower().replace("-", "_").replace(" ", "_")
-    if any(k in name for k in ("emergency", "ambul", "fire", "pemadam", "damkar", "police", "polisi")):
-        return CLASS_EMERGENCY
-    if any(k in name for k in ("motor", "bike", "scooter", "roda_dua")):
-        return CLASS_MOTORCYCLE
-    if any(k in name for k in ("truck", "truk", "bus", "bis", "big", "heavy", "lorry", "trailer")):
-        return CLASS_BIG_VEHICLE
-    if any(k in name for k in ("car", "mobil", "sedan", "suv", "mpv", "van", "pickup", "vehicle")):
-        return CLASS_CAR
-    return None
+    name = str(raw_name).strip().lower()
+    return _CLASS_NAME_MAP.get(name)
 
 
 def _load_model():
@@ -123,6 +129,8 @@ def inferFrameWithBoxes(frame) -> tuple[tuple[int, int, int, int], list[dict]]:
                 )
                 logical = _map_class_name(raw_name)
                 if logical is None:
+                    continue
+                if logical == CLASS_EMERGENCY and (conf is None or float(conf) < EMERGENCY_CONF_THRESHOLD):
                     continue
                 counts[logical] += 1
                 detections.append(
@@ -259,61 +267,11 @@ class YoLoWorker:
             return {k: dict(v) for k, v in self._camera_snapshots.items()}
 
     def notify_phase_change(self, active_streams: list[int]):
-        active_set = {int(s) for s in (active_streams or [])}
-        active_key = tuple(sorted(active_set))
-        if not active_key:
-            return
-
-        with self._counts_lock:
-            for sid in active_set:
-                entry = self._last_stream_counts.get(f"S{sid}")
-                if isinstance(entry, dict) and entry.get("emergency", 0) > 0:
-                    entry["emergency"] = 0
-
-        lanes_info = getattr(self.config, "lanes_info", []) or []
-        positions = self._camera_positions(lanes_info)
-        if not positions:
-            return
-
-        active_positions = []
-        red_positions = []
-        for pos in positions:
-            pos_streams = self._streams_for_pos(lanes_info, pos)
-            if any(sid in active_set for sid in pos_streams):
-                active_positions.append(pos)
-            else:
-                red_positions.append(pos)
-
-        if not red_positions:
-            return
-
-        with self._scan_lock:
-            if active_key == self._last_active_key:
-                return
-            self._last_active_key = active_key
-            ref_pos = self._last_scanned_pos if self._last_scanned_pos in positions else (
-                active_positions[0] if active_positions else positions[0]
-            )
-            if SCAN_MODE.upper() == "ALL_RED":
-                ordered_red = sorted(red_positions, key=lambda p: (p - ref_pos) % 8)
-                targets = ordered_red
-            else:
-                # Pilih posisi merah yang paling lama belum di-scan agar seluruh posisi
-                # pada config["lanes"] (4, 6, 8, dst.) selalu kebagian scan; jika seri,
-                # ambil posisi terdekat berikutnya searah jarum jam (45 deg untuk 8 jalur).
-                ordered_red = sorted(
-                    red_positions,
-                    key=lambda p: (self._pos_last_scan_ts.get(p, 0.0), (p - ref_pos - 1) % 8),
-                )
-                targets = [ordered_red[0]]
-            self._pending_scan_targets = list(targets)
-            self._scan_event.set()
-
-        print(
-            f"[YOLO][TRIGGER] Ganti fase (GREEN={[f'S{s}' for s in active_key]}) "
-            f"-> jadwal capture 1x di pos={targets}",
-            flush=True,
-        )
+        # No-op: scan sekarang berjalan round-robin kontinu, tidak dibatasi
+        # oleh pergantian fase lampu. Dipertahankan agar pemanggilan dari
+        # MasterController tidak error.
+        active_key = tuple(sorted(int(s) for s in (active_streams or [])))
+        print(f"[YOLO][SCAN] notify_phase_change (no-op, round-robin aktif) active={active_key}", flush=True)
 
     def attach_serial(self, serial):
         self._cam_attached_serial = serial
@@ -611,6 +569,19 @@ class YoLoWorker:
             for sid in streams:
                 self._last_stream_counts[f"S{sid}"] = dict(counts_payload)
 
+        # Log update counts per posisi target (debug)
+        counts_summary = ", ".join(
+            f"S{sid}: m={self._last_stream_counts[f'S{sid}']['motorcycle']}, "
+            f"c={self._last_stream_counts[f'S{sid}']['car']}, "
+            f"b={self._last_stream_counts[f'S{sid}']['truck']}, "
+            f"e={self._last_stream_counts[f'S{sid}']['emergency']}"
+            for sid in streams
+        )
+        print(
+            f"[YOLO][S{streams[0] if streams else target}] counts @ pos={target} | {counts_summary}",
+            flush=True,
+        )
+
         # Render bounding box ke gambar lalu simpan snapshot untuk web Live Cameras
         try:
             vis = _draw_preview(frame, target, motor, car, truk, emergency, detections)
@@ -636,18 +607,51 @@ class YoLoWorker:
         except Exception as e:
             print(f"[YOLO][WARN] gagal encode snapshot web: {e}", flush=True)
 
-        for sid in streams:
-            print(
-                f"[YOLO][S{sid}] capture 1x @ pos={target} ({POS_TO_DIR.get(target, '?')}) | "
-                f"total={total} (motor={motor}, car={car}, big={truk}, emergency={emergency})",
-                flush=True,
-            )
-
+        # Konfirmasi emergency: jika frame pertama mendeteksi emergency > 0,
+        # ambil frame tambahan di posisi yang sama dan jalankan inference ulang.
+        # Panggil callback hanya jika konfirmasi juga mendeteksi emergency > 0.
         if emergency > 0 and callable(self._emergency_callback):
+            # Buang buffer frame lama dengan 2-3x grab sebelum read konfirmasi
+            for _ in range(3):
+                try:
+                    cap.grab()
+                except Exception:
+                    pass
             try:
-                self._emergency_callback(streams)
+                ret2, frame2 = cap.read()
             except Exception:
-                pass
+                ret2, frame2 = False, None
+
+            confirmed_emergency = 0
+            confirmed_detections = []
+            if ret2 and frame2 is not None:
+                (m2, c2, t2, e2), det2 = inferFrameWithBoxes(frame2)
+                confirmed_emergency = e2
+                confirmed_detections = det2
+
+            if confirmed_emergency > 0:
+                # Log detail emergency terkonfirmasi: nama kelas mentah, confidence, stream
+                emg_details = []
+                for det in confirmed_detections:
+                    if det.get("cls") == CLASS_EMERGENCY:
+                        emg_details.append(
+                            f"{det.get('name', '?')} conf={det.get('conf', 0.0):.2f}"
+                        )
+                print(
+                    f"[YOLO][EMERGENCY] Konfirmasi emergency @ pos={target} "
+                    f"streams={streams} | detail={'; '.join(emg_details)}",
+                    flush=True,
+                )
+                try:
+                    self._emergency_callback(streams)
+                except Exception:
+                    pass
+            else:
+                print(
+                    f"[YOLO][EMERGENCY] Deteksi awal emergency @ pos={target} "
+                    f"tidak dikonfirmasi pada frame kedua (diabaikan)",
+                    flush=True,
+                )
 
     def _camera_loop(self):
         try:
@@ -666,38 +670,35 @@ class YoLoWorker:
 
         _load_model()
 
-        lanes_info = self.config.lanes_info
-        positions = self._camera_positions(lanes_info)
-        if not positions:
-            print("[YOLO][CAM][WARN] tidak ada posisi kamera dari lanes_info; fallback dummy", flush=True)
-            self._release_cap()
-            self._dummy_loop()
-            return
-
-        print(f"[YOLO][CAM] mode event-driven aktif (SCAN_MODE={SCAN_MODE}), posisi={positions}", flush=True)
+        print("[YOLO][CAM] mode round-robin scan aktif", flush=True)
         self._perform_home()
 
+        scan_idx = 0
         try:
             while not self._stop_event.is_set():
-                triggered = self._scan_event.wait(timeout=0.5)
-                if self._stop_event.is_set():
-                    break
-                if not triggered:
-                    continue
+                # Ambil posisi terbaru dari config setiap iterasi (aman untuk hot-reload)
+                lanes_info = getattr(self.config, "lanes_info", []) or []
+                positions = self._camera_positions(lanes_info)
+                if not positions:
+                    print("[YOLO][CAM][WARN] tidak ada posisi kamera dari lanes_info; fallback dummy", flush=True)
+                    self._release_cap()
+                    self._dummy_loop()
+                    return
 
-                with self._scan_lock:
-                    targets = list(self._pending_scan_targets)
-                    self._pending_scan_targets.clear()
-                    self._scan_event.clear()
+                if scan_idx >= len(positions):
+                    scan_idx = 0
+                target = positions[scan_idx]
+                scan_idx = (scan_idx + 1) % len(positions)
 
                 if not ENABLE_CAMERA_YOLO:
                     return
 
-                lanes_info = self.config.lanes_info
-                for target in targets:
-                    if self._stop_event.is_set():
-                        break
-                    self._capture_once_at(cap, lanes_info, target)
+                self._capture_once_at(cap, lanes_info, target)
+
+                # Jeda antar posisi agar CPU dan bus serial tidak terlalu padat;
+                # gunakan stop_event.wait agar shutdown responsif.
+                if self._stop_event.wait(CAM_SCAN_INTERVAL_SEC):
+                    break
         finally:
             self._release_cap()
 
