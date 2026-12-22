@@ -754,11 +754,10 @@ class YoLoWorker:
 
         _load_model()
 
-        print("[YOLO][CAM] mode ping-pong scan aktif", flush=True)
+        print("[YOLO][CAM] mode round-robin scan aktif", flush=True)
         self._perform_home()
 
         scan_idx = 0
-        scan_dir = 1  # 1 = maju, -1 = mundur (ping-pong)
         try:
             while not self._stop_event.is_set():
                 # Ambil posisi terbaru dari config setiap iterasi (aman untuk hot-reload)
@@ -770,9 +769,10 @@ class YoLoWorker:
                     self._dummy_loop()
                     return
 
-                target, scan_idx, scan_dir = self._next_scan_target(
-                    positions, scan_idx, scan_dir
-                )
+                # Round-robin: maju terus, melingkar kembali ke index 0
+                scan_idx %= len(positions)
+                target = positions[scan_idx]
+                scan_idx = (scan_idx + 1) % len(positions)
 
                 if not ENABLE_CAMERA_YOLO:
                     return
@@ -785,31 +785,6 @@ class YoLoWorker:
                     break
         finally:
             self._release_cap()
-
-    def _next_scan_target(self, positions: list[int], scan_idx: int, scan_dir: int):
-        """Hitung target ping-pong berikutnya dan state yang diperbarui.
-
-        Pola: 1 -> 3 -> 5 -> 7 -> 5 -> 3 -> 1 (tidak melintasi >360 derajat).
-        Aman terhadap hot-reload: jika scan_idx keluar batas, reset ke awal.
-        Jika hanya ada <= 1 posisi, tetap di posisi tersebut.
-        """
-        n = len(positions)
-        if n <= 1:
-            return positions[0], 0, 1
-        if scan_idx < 0 or scan_idx >= n:
-            scan_idx = 0
-            scan_dir = 1
-        # Target sekarang = posisi di scan_idx (jangan melompat ke index berikutnya
-        # di pemanggilan pertama), lalu maju/mundur (ping-pong).
-        target = positions[scan_idx]
-        next_idx = scan_idx + scan_dir
-        if next_idx >= n:
-            next_idx = n - 2
-            scan_dir = -1
-        elif next_idx < 0:
-            next_idx = 1
-            scan_dir = 1
-        return target, next_idx, scan_dir
 
     def _recover_cam_error(self, err_name: str, target: int):
         if err_name == "BUSY":

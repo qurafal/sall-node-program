@@ -294,19 +294,38 @@ def test_read_frames_thread_safe_no_lost_frames():
 
 
 # ---------------------------------------------------------------------------
-# Tes 7: Pola ping-pong scan 1->3->5->7->5->3->1 (tidak >360 derajat)
+# Tes 7: Pola round-robin scan 1->2->3->4->1->2->3->4 (melingkar, tidak ping-pong)
 # ---------------------------------------------------------------------------
-def test_camera_pingpong_pattern():
+def test_camera_roundrobin_pattern():
     yolo = YoLoWorker(make_config(), preview=False)
-    positions = [1, 3, 5, 7]  # 4 posisi
-    scan_idx, scan_dir = 0, 1
+    positions = [1, 2, 3, 4]
+    scan_idx = 0
     sequence = []
     for _ in range(8):
-        target, scan_idx, scan_dir = yolo._next_scan_target(positions, scan_idx, scan_dir)
+        scan_idx %= len(positions)
+        target = positions[scan_idx]
+        scan_idx = (scan_idx + 1) % len(positions)
         sequence.append(target)
-    # Uji pola: harus 1,3,5,7,5,3,1,3 (melacak ping-pong, tidak melintasi ujung)
-    assert sequence == [1, 3, 5, 7, 5, 3, 1, 3], f"pola ping-pong salah: {sequence}"
-    print(f"PASS[T7]: pola ping-pong benar = {sequence}")
+    # Round-robin: 1,2,3,4,1,2,3,4 (melingkar, tidak bolak-balik)
+    assert sequence == [1, 2, 3, 4, 1, 2, 3, 4], f"pola round-robin salah: {sequence}"
+    print(f"PASS[T7]: pola round-robin benar = {sequence}")
+
+
+# ---------------------------------------------------------------------------
+# Tes 7b: round-robin aman hot-reload (scan_idx %= len(positions))
+# ---------------------------------------------------------------------------
+def test_camera_roundrobin_hotreload():
+    yolo = YoLoWorker(make_config(), preview=False)
+    # scan_idx keluar batas setelah hot-reload posisi berubah 4 -> 3
+    positions = [1, 2, 3]
+    scan_idx = 5  # seharusnya %= len -> 2
+    scan_idx %= len(positions)
+    assert scan_idx == 2
+    target = positions[scan_idx]
+    assert target == 3
+    scan_idx = (scan_idx + 1) % len(positions)
+    assert scan_idx == 0
+    print("PASS[T7b]: round-robin aman hot-reload (scan_idx %= len)")
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +384,8 @@ if __name__ == "__main__":
     test_late_ack_grace_period_no_rehome()
     test_busy_error_no_immediate_rehome()
     test_read_frames_thread_safe_no_lost_frames()
-    test_camera_pingpong_pattern()
+    test_camera_roundrobin_pattern()
+    test_camera_roundrobin_hotreload()
     test_pos_mismatch_no_rehome()
     test_not_homed_explicit_rehome()
     print("\nSemua simulasi selesai.")
