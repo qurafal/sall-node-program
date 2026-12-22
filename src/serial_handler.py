@@ -18,26 +18,33 @@ OPEN_SETTLE_SEC = 0.2
 # Kapasitas antrian frame kamera; frame tertanggal dibuang saat penuh.
 CAM_QUEUE_MAXLEN = 32
 
+# Kapasitas antrian frame non-kamera (untuk MasterController).
+FRAME_QUEUE_MAXLEN = 64
+
 
 class SerialHandler:
     def __init__(self, config_mgr):
         self.config = config_mgr
         self._buffer = bytearray()
         self._write_lock = threading.Lock()
-        # Serialisasi pembaca RX di seluruh thread: satu read_frames() harus
-        # bersifat atomik (read_all + manipulasi _buffer) untuk mencegah dua
-        # thread berebut port serial yang sama.
+        # Serialisasi akses ke port serial dan _buffer (hanya reader thread +
+        # clear_rx_buffer). read_frames() sekarang baca dari _frame_queue.
         self._read_lock = threading.Lock()
         self._cam_listeners = []
         self._cam_lock = threading.Lock()
-        # Antrian + event khusus frame kamera (ACK_CAM_DONE / ACK_CAM_ERROR).
-        # Frame kamera yang dibaca oleh loop MasterController (read_frames)
-        # disimpan di sini dan di-signal, sehingga konsumen kamera (YoLoWorker)
-        # dapat mengambilnya secara independen tanpa bergantung pada waktu
-        # MasterController memanggil read_frames().
+        self._frame_lock = threading.Lock()
+        # Antrian frame non-kamera (ACK_TRANSITION, ACK_INIT_OK, dst.) untuk
+        # MasterController. Diisi oleh reader thread latar belakang.
+        self._frame_queue = deque(maxlen=FRAME_QUEUE_MAXLEN)
+        # Antrian frame kamera (ACK_CAM_DONE / ACK_CAM_ERROR) untuk YoLoWorker.
         self._cam_queue = deque(maxlen=CAM_QUEUE_MAXLEN)
         self._cam_event = threading.Event()
         self.serial = None
+        # Reader thread latar belakang: selalu mencuri port serial sehingga
+        # frame kamera di-routing ke _cam_queue segera tiba, tidak bergantung
+        # pada kapan MasterController memanggil read_frames().
+        self._reader_stop = threading.Event()
+        self._reader_thread = None
         # Ter-set setelah port berhasil dibuka (dan pembaca RX siap); thread-safe.
         self._connected_event = threading.Event()
         self._open()
@@ -89,9 +96,15 @@ class SerialHandler:
             pass
         # Port terbuka dan buffer bersih: tandai siap terhubung (thread-safe).
         self._connected_event.set()
+        # Mulai reader thread latar belakang.
+        self._reader_stop.clear()
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, daemon=True, name="serial_reader"
+        )
+        self._reader_thread.start()
 
     def clear_rx_buffer(self):
-        """Buang byte serial yang belum terbaca + buffer frame internal.
+        """Buang byte serial yang belum terbaca + semua antrian frame.
 
         Dipanggil tepat sebelum command baru dikirim supaya ACK basi
         (mis. ACK_TRANSITION / ACK_REJECTED dari siklus sebelumnya) tidak
@@ -99,10 +112,13 @@ class SerialHandler:
         """
         try:
             if self.serial is not None and self.serial.is_open:
-                self.serial.read_all()
+                with self._read_lock:
+                    self.serial.read_all()
         except Exception:
             pass
         self._buffer.clear()
+        with self._frame_lock:
+            self._frame_queue.clear()
         self.clear_camera_queue()
 
     @property
@@ -132,26 +148,15 @@ class SerialHandler:
                 pass
 
     def read_frames(self):
-        if self.serial is None:
-            return []
-        with self._read_lock:
-            data = self.serial.read_all()
-            if data:
-                self._buffer.extend(data)
-            frames = parse_stream(self._buffer)
-            self._compact_buffer()
+        """Ambil semua frame non-kamera dari antrian reader thread.
+
+        Frame kamera (ACK_CAM_DONE / ACK_CAM_ERROR) telah di-routing oleh
+        reader thread ke _cam_queue dan tidak akan muncul di sini.
+        """
         result = []
-        for cmd, payload in frames:
-            if cmd in (Command.ACK_CAM_DONE, Command.ACK_CAM_ERROR):
-                self._dispatch_camera(cmd, payload)
-                # Forward frame kamera ke antrian kamera (bukan dibuang/ditelang)
-                # agar konsumen kamera (YoLoWorker) tetap mendapatkannya meskipun
-                # MasterController adalah pemanggil read_frames().
-                with self._cam_lock:
-                    self._cam_queue.append((cmd, payload))
-                self._cam_event.set()
-                continue
-            result.append((cmd, payload))
+        with self._frame_lock:
+            while self._frame_queue:
+                result.append(self._frame_queue.popleft())
         return result
 
     def pop_camera_frame(self):
@@ -189,6 +194,40 @@ class SerialHandler:
             self._cam_queue.clear()
         self._cam_event.clear()
 
+    def _reader_loop(self):
+        """Thread latar belakang: baca serial terus-menerus dan route frame.
+
+        Frame kamera -> _cam_queue (+ _cam_event) untuk YoLoWorker.
+        Frame non-kamera -> _frame_queue untuk MasterController (read_frames).
+        Satu-satunya thread yang menyentuh port serial untuk pembaca, sehingga
+        tidak ada dua thread berebut membaca serial.
+        """
+        while not self._reader_stop.is_set():
+            if self.serial is None:
+                time.sleep(0.01)
+                continue
+            try:
+                data = self.serial.read_all()
+            except Exception:
+                time.sleep(0.01)
+                continue
+            if not data:
+                time.sleep(0.005)
+                continue
+            with self._read_lock:
+                self._buffer.extend(data)
+                frames = parse_stream(self._buffer)
+                self._compact_buffer()
+            for cmd, payload in frames:
+                if cmd in (Command.ACK_CAM_DONE, Command.ACK_CAM_ERROR):
+                    self._dispatch_camera(cmd, payload)
+                    with self._cam_lock:
+                        self._cam_queue.append((cmd, payload))
+                    self._cam_event.set()
+                else:
+                    with self._frame_lock:
+                        self._frame_queue.append((cmd, payload))
+
     def _compact_buffer(self):
         buf = self._buffer
         n = len(buf)
@@ -223,6 +262,14 @@ class SerialHandler:
         except Exception:
             pass
         self.serial = None
+        # Hentikan reader thread.
+        self._reader_stop.set()
+        if self._reader_thread is not None:
+            self._reader_thread.join(timeout=2.0)
+            self._reader_thread = None
         self._buffer.clear()
+        with self._frame_lock:
+            self._frame_queue.clear()
+        self.clear_camera_queue()
         self._connected_event.clear()
 

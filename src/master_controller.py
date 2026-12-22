@@ -657,6 +657,13 @@ class MasterController:
                 self.yolo_worker.attach_serial(self.serial)
             except Exception:
                 pass
+        # Register sebagai camera listener (log only) untuk memantau routing
+        # frame kamera saat clearance, tanpa mengganggu listener YoLoWorker.
+        if self.serial is not None and hasattr(self.serial, "register_camera_listener"):
+            try:
+                self.serial.register_camera_listener(self._on_cam_frame_log)
+            except Exception:
+                pass
 
     def _close_serial(self):
         if self.serial is not None:
@@ -760,12 +767,12 @@ class MasterController:
         return AckStatus.TIMEOUT
 
     def _drain_serial_frames(self):
-        """Baca frame serial yang tersedia tanpa menunggu ACK tertentu.
+        """Serap frame serial yang tersedia selama clearance/heartbeat.
 
-        Dipakai selama clearance/heartbeat agar frame apa pun yang tiba
-        (termasuk ACK kamera) terus di-routing oleh SerialHandler.read_frames()
-        ke antrian kamera (YoLoWorker) dan tidak tertahan di buffer sehingga
-        perintah kamera paralel (CMD_CAM_GOTO) tidak kehilangan ACK-nya.
+        Reader thread latar belakang SerialHandler sudah route frame kamera
+        ke _cam_queue secara independen; pemanggilan ini membantu membuang
+        frame non-kamera basi dari _frame_queue dan memastikan tidak ada
+        tumpukan di buffer serial. Dipanggil setiap 50ms selama Clearance.
         """
         if self.serial is None:
             return
@@ -773,6 +780,21 @@ class MasterController:
             self.serial.read_frames()
         except Exception:
             pass
+
+    def _on_cam_frame_log(self, cmd: int, payload: bytes):
+        """Listener log-only untuk frame kamera (dipanggil reader thread).
+
+        Memastikan ACK_CAM_DONE / ACK_CAM_ERROR yang tiba selama Clearance
+        tercatat di log MasterController sebagai bukti routing berhasil.
+        """
+        if cmd == Command.ACK_CAM_DONE:
+            pos = payload[0] if payload else None
+            print(f"[MASTER][CLEARANCE] ACK_CAM_DONE diterima dan di-routing ke "
+                  f"YoLoWorker (pos={pos})", flush=True)
+        elif cmd == Command.ACK_CAM_ERROR:
+            code = payload[0] if payload else 0
+            print(f"[MASTER][CLEARANCE] ACK_CAM_ERROR diterima dan di-routing ke "
+                  f"YoLoWorker (code=0x{code:02X})", flush=True)
 
     def _send_manual_set(self, stream_id: int, color: int) -> bool:
         """Send CMD_MANUAL_SET and wait for ACK_TRANSITION. Returns True on success."""

@@ -215,6 +215,7 @@ CAM_REHOME_RETRIES = 2
 CAM_COOLDOWN_SEC = 0.4
 CAM_SETTLE_SEC = 0.20
 CAM_GRAB_COUNT = 5
+CAM_GOTO_MAX_FAILS = 3
 # Grace period (detik) untuk menunggu ACK kamera yang tiba tepat setelah
 # deadline utama (mis. MasterController baru membaca serial setelah Clearance
 # 6s selesai). Mencegah re-home sembarangan hanya karena ACK terlambat.
@@ -241,6 +242,7 @@ class YoLoWorker:
         self._cam_current_pos = None
         self._cam_error = None
         self._is_homed = False
+        self._goto_fail_count = 0
         self._cap = None
         self._cam_attached_serial = None
 
@@ -545,17 +547,26 @@ class YoLoWorker:
         self._cam_error = None
         self._cam_current_pos = None
         if not self._send_cam(Command.CMD_CAM_GOTO, bytes([target & 0xFF])):
-            self._is_homed = False
+            self._goto_fail_count += 1
+            print(f"[YOLO][CAM][WARN] gagal mengirim CMD_CAM_GOTO target={target} "
+                  f"(fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})", flush=True)
+            if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
+                self._maybe_rehome(target)
             return False
 
         got = self._wait_cam(CAM_CMD_TIMEOUT_SEC)
         if not got:
-            print(f"[YOLO][CAM][WARN] timeout GOTO target={target}; tetap capture langsung", flush=True)
+            self._goto_fail_count += 1
+            print(f"[YOLO][CAM][WARN] timeout GOTO target={target}; tetap capture langsung "
+                  f"(fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})", flush=True)
+            if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
+                self._maybe_rehome(target)
             return False
 
         if self._cam_error is not None:
             if self._cam_error == "NOT_HOMED":
                 self._is_homed = False
+                self._goto_fail_count = 0
                 if self._perform_home():
                     self._cam_event.clear()
                     self._cam_error = None
@@ -565,20 +576,55 @@ class YoLoWorker:
                     got = self._wait_cam(CAM_CMD_TIMEOUT_SEC)
                     if got and self._cam_error is None and self._cam_current_pos == target:
                         self._is_homed = True
+                        self._goto_fail_count = 0
                         return True
+            else:
+                # BUSY / STALL / dst.: jangan segera re-home. Catat gagal dan
+                # biarkan _maybe_rehome memutuskan pada pemanggilan berikutnya.
+                self._goto_fail_count += 1
+                print(f"[YOLO][CAM][WARN] error kamera {self._cam_error} pada GOTO "
+                      f"target={target} (fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})",
+                      flush=True)
+                if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
+                    self._maybe_rehome(target)
             return False
 
         if self._cam_current_pos == target:
             self._is_homed = True
+            self._goto_fail_count = 0
             return True
-        self._is_homed = False
+        # Posisi tidak cocok tapi ACK diterima: jangan reset _is_homed sepenuhnya,
+        # hanya catat gagal.
+        self._goto_fail_count += 1
+        print(f"[YOLO][CAM][WARN] GOTO target={target} selesai di pos="
+              f"{self._cam_current_pos} (harus {target}) "
+              f"(fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})", flush=True)
+        if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
+            self._maybe_rehome(target)
         return False
+
+    def _maybe_rehome(self, target: int):
+        """Re-home hanya jika motor tidak BUSY dan gagal berturut-turut >= limit.
+
+        Dipanggil setelah sekumpulan GOTO gagal agar tidak memicu homing
+        berulang hanya karena 1x timeout ACK (mis. selama Clearance 6s).
+        """
+        if self._cam_error == "BUSY":
+            print(f"[YOLO][CAM] motor BUSY pada target={target}; jeda sebelum re-home",
+                  flush=True)
+            return
+        self._is_homed = False
+        self._goto_fail_count = 0
+        print(f"[YOLO][CAM] memulai re-home setelah {CAM_GOTO_MAX_FAILS} GOTO gagal "
+              f"berturut-turut (target={target})", flush=True)
+        self._perform_home()
 
     def _capture_once_at(self, cap, lanes_info, target: int):
         # Gerakkan motor bila terpasang; bila motor tidak merespons, tetap capture dari USB
         if self._is_homed:
-            if not self._goto_target(target) and self._cam_error not in (None, "NOT_HOMED"):
-                self._recover_cam_error(self._cam_error, target)
+            if not self._goto_target(target):
+                # _goto_target sudah menangani _maybe_rehome; cukup capture langsung.
+                pass
         elif self._perform_home():
             self._goto_target(target)
 
