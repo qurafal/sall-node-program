@@ -112,7 +112,7 @@ class MasterController:
         self._preempt_start_time: float = 0.0
         self._preempt_phase = "IDLE"  # IDLE, CLEARING, HOLDING, EXITING
         # Lamp shadow tracker: stream_id -> "RED"|"YELLOW"|"GREEN"|"OFF"
-        self._lamp_colors: dict[int, str] = {i: "RED" for i in range(8)}
+        self._lamp_colors: dict[int, str] = {i: "OFF" for i in range(8)}
         # Activity logs for telemetry
         self._activity_logs: list[str] = []
         self._max_logs = 20
@@ -218,7 +218,7 @@ class MasterController:
             self._update_lamp_color(sid, "GREEN")
         for sid in range(8):
             if sid not in outgoing and sid not in target_set:
-                self._update_lamp_color(sid, "RED")
+                self._update_lamp_color(sid, "OFF")
 
     @property
     def serial_connected(self):
@@ -702,9 +702,14 @@ class MasterController:
         self.stream_expires.clear()
         self.active_set = []
         self._prev_active_before_transition = []
-        # All streams RED on phase reset
+        # All streams OFF on phase reset; kirim OFF ke ESP32 agar lampu fisik tidak menyala
         for sid in range(8):
-            self._update_lamp_color(sid, "RED")
+            self._update_lamp_color(sid, "OFF")
+            try:
+                if self.serial is not None:
+                    self._send(Command.CMD_SET_STREAM, bytes([sid & 0xFF, 0x03]))
+            except Exception:
+                pass
 
     def _min_green_elapsed(self) -> bool:
         try:
@@ -935,8 +940,8 @@ class MasterController:
         self._prev_active_before_transition = []
         self._lookahead_computed = False
         for sid in range(8):
-            self._update_lamp_color(sid, "RED")
-        print("[MASTER] Manual exit complete: all streams RED, ready for AUTO re-evaluation")
+            self._update_lamp_color(sid, "OFF")
+        print("[MASTER] Manual exit complete: all streams OFF, ready for AUTO re-evaluation")
         return True
 
     # ---------- State transitions ----------
@@ -1201,7 +1206,7 @@ class MasterController:
                                 continue
                             print(f"[MASTER][TRANSITION] Clearance {clearance}s selesai (heartbeat terkirim={beats})")
                             for sid in range(8):
-                                self._update_lamp_color(sid, "RED")
+                                self._update_lamp_color(sid, "OFF")
 
                             guard_deadline = time.time() + CLEARANCE_GUARD_SEC
                             while self._running and time.time() < guard_deadline:
@@ -1331,7 +1336,7 @@ class MasterController:
                             self.green_streams.clear()
                             self.stream_expires.clear()
                             for sid in range(8):
-                                self._update_lamp_color(sid, "RED")
+                                self._update_lamp_color(sid, "OFF")
                             self._prev_active_before_transition = []
                             if self.next_active_set:
                                 self.active_set = list(self.next_active_set)
