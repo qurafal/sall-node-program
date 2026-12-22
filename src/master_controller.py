@@ -337,6 +337,7 @@ class MasterController:
                         if not self._send_heartbeat_keepalive():
                             self._enter(MasterState.FAULT)
                             return
+                    self._drain_serial_frames()
                     rem = deadline - now
                     if rem <= 0:
                         break
@@ -634,6 +635,7 @@ class MasterController:
                 if now - self._last_heartbeat >= 1.0:
                     if not self._send_heartbeat_keepalive():
                         return
+                self._drain_serial_frames()
                 rem = deadline - now
                 if rem <= 0:
                     break
@@ -757,6 +759,21 @@ class MasterController:
             time.sleep(POLL_INTERVAL_SEC)
         return AckStatus.TIMEOUT
 
+    def _drain_serial_frames(self):
+        """Baca frame serial yang tersedia tanpa menunggu ACK tertentu.
+
+        Dipakai selama clearance/heartbeat agar frame apa pun yang tiba
+        (termasuk ACK kamera) terus di-routing oleh SerialHandler.read_frames()
+        ke antrian kamera (YoLoWorker) dan tidak tertahan di buffer sehingga
+        perintah kamera paralel (CMD_CAM_GOTO) tidak kehilangan ACK-nya.
+        """
+        if self.serial is None:
+            return
+        try:
+            self.serial.read_frames()
+        except Exception:
+            pass
+
     def _send_manual_set(self, stream_id: int, color: int) -> bool:
         """Send CMD_MANUAL_SET and wait for ACK_TRANSITION. Returns True on success."""
         payload = bytes([stream_id & 0xFF, color & 0xFF])
@@ -870,6 +887,7 @@ class MasterController:
                     except Exception:
                         return False
                     self._last_heartbeat = nowh
+                self._drain_serial_frames()
                 rem = deadline - nowh
                 if rem <= 0:
                     break
@@ -1148,6 +1166,11 @@ class MasterController:
                                         break
                                     self._last_heartbeat = nowh
                                     beats += 1
+                                # Jaga agar frame kamera (ACK_CAM_DONE dst.) yang
+                                # tiba selama Clearance di-routing ke antrian kamera
+                                # (YoLoWorker) dan tidak tertahan di buffer, sehingga
+                                # CMD_CAM_GOTO paralel tidak kehilangan ACK-nya.
+                                self._drain_serial_frames()
                                 rem = deadline - nowh
                                 if rem <= 0:
                                     break
@@ -1409,6 +1432,7 @@ class MasterController:
                                         self._enter(MasterState.FAULT)
                                         break
                                     self._last_heartbeat = nowh
+                                self._drain_serial_frames()
                                 rem = deadline - nowh
                                 if rem <= 0:
                                     break

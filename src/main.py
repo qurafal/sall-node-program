@@ -13,7 +13,7 @@ from yolo_worker import YoLoWorker
 from command_processing import CommandProcessor
 from web_bridge import WebBridge
 
-PREVIEW_WINDOW_NAME = "SALLL
+PREVIEW_WINDOW_NAME = "SALLL"
 SERIAL_CONNECT_TIMEOUT_SEC = 10.0
 
 

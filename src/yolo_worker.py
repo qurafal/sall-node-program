@@ -215,6 +215,10 @@ CAM_REHOME_RETRIES = 2
 CAM_COOLDOWN_SEC = 0.4
 CAM_SETTLE_SEC = 0.20
 CAM_GRAB_COUNT = 5
+# Grace period (detik) untuk menunggu ACK kamera yang tiba tepat setelah
+# deadline utama (mis. MasterController baru membaca serial setelah Clearance
+# 6s selesai). Mencegah re-home sembarangan hanya karena ACK terlambat.
+CAM_LATE_ACK_GRACE_SEC = 0.5
 
 
 class YoLoWorker:
@@ -286,15 +290,23 @@ class YoLoWorker:
         self._cam_attached_serial = None
 
     def _on_cam_frame(self, cmd: int, payload: bytes):
+        if cmd not in (Command.ACK_CAM_DONE, Command.ACK_CAM_ERROR):
+            return
+        self._apply_cam_frame(cmd, payload)
+        self._cam_event.set()
+
+    def _apply_cam_frame(self, cmd: int, payload: bytes):
+        """Terapkan frame kamera ke state internal (_cam_current_pos / _cam_error).
+
+        Dipakai baik oleh _on_cam_frame (via SerialHandler.read_frames) maupun
+        oleh _wait_cam (frame yang diambil dari antrian kamera SerialHandler).
+        """
         if cmd == Command.ACK_CAM_DONE:
             self._cam_current_pos = payload[0] if payload else None
             self._cam_error = None
         elif cmd == Command.ACK_CAM_ERROR:
             code = payload[0] if payload else 0
             self._cam_error = decode_cam_error(code)
-        else:
-            return
-        self._cam_event.set()
 
     def _camera_positions(self, lanes_info):
         positions = []
@@ -328,6 +340,40 @@ class YoLoWorker:
             return True
         except Exception:
             return False
+
+    def _wait_cam(self, timeout: float) -> bool:
+        """Tunggu ACK kamera hingga timeout (plus grace period untuk ACK telat).
+
+        Mengembalikan True jika frame kamera diterima sebelum deadline, TERUSCA
+        jika ACK tiba terlambat dalam grace period (mis. MasterController baru
+        membaca serial setelah Clearance 6s selesai). Frame yang diterima
+        diterapkan ke state internal (_cam_current_pos / _cam_error).
+
+        False hanya jika ACK benar-benar tidak pernah terbaca — caller tidak
+        perlu memicu CMD_CAM_HOME berulang-ulang hanya karena kehilangan ACK.
+        """
+        ser = self._cam_attached_serial
+        if ser is None:
+            return bool(self._cam_event.wait(timeout))
+        frame = ser.wait_camera_frame(timeout)
+        if frame is not None:
+            self._apply_cam_frame(frame[0], frame[1])
+            return True
+        # Grace period: tunggu sejenak lagi untuk ACK yang tiba tepat setelah
+        # deadline utama (terjadi saat MasterController baru drain serial
+        # setelah Clearance selesai).
+        if CAM_LATE_ACK_GRACE_SEC > 0:
+            frame = ser.wait_camera_frame(CAM_LATE_ACK_GRACE_SEC)
+            if frame is not None:
+                self._apply_cam_frame(frame[0], frame[1])
+                print(
+                    f"[YOLO][CAM][INFO] ACK kamera tiba terlambat (dalam grace "
+                    f"period); tidak memicu re-home sembarangan",
+                    flush=True,
+                )
+                return True
+        print(f"[YOLO][CAM][WARN] ACK kamera tidak pernah terbaca dalam {timeout}s", flush=True)
+        return False
 
     def _open_usb_camera(self, cv2):
         candidates = [CAMERA_INDEX] if CAMERA_INDEX is not None else list(range(10))
@@ -480,7 +526,7 @@ class YoLoWorker:
             self._cam_current_pos = None
             if not self._send_cam(Command.CMD_CAM_HOME):
                 return False
-            if self._cam_event.wait(CAM_HOME_TIMEOUT_SEC):
+            if self._wait_cam(CAM_HOME_TIMEOUT_SEC):
                 if self._cam_error is None and self._cam_current_pos == 0:
                     self._is_homed = True
                     print("[YOLO][CAM] homing selesai (ACK_CAM_DONE pos=0)", flush=True)
@@ -502,10 +548,9 @@ class YoLoWorker:
             self._is_homed = False
             return False
 
-        got = self._cam_event.wait(CAM_CMD_TIMEOUT_SEC)
+        got = self._wait_cam(CAM_CMD_TIMEOUT_SEC)
         if not got:
             print(f"[YOLO][CAM][WARN] timeout GOTO target={target}; tetap capture langsung", flush=True)
-            self._is_homed = False
             return False
 
         if self._cam_error is not None:
@@ -517,7 +562,7 @@ class YoLoWorker:
                     self._cam_current_pos = None
                     if not self._send_cam(Command.CMD_CAM_GOTO, bytes([target & 0xFF])):
                         return False
-                    got = self._cam_event.wait(CAM_CMD_TIMEOUT_SEC)
+                    got = self._wait_cam(CAM_CMD_TIMEOUT_SEC)
                     if got and self._cam_error is None and self._cam_current_pos == target:
                         self._is_homed = True
                         return True
