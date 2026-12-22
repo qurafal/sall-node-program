@@ -691,51 +691,23 @@ class YoLoWorker:
         except Exception as e:
             print(f"[YOLO][WARN] gagal encode snapshot web: {e}", flush=True)
 
-        # Konfirmasi emergency: jika frame pertama mendeteksi emergency > 0,
-        # ambil frame tambahan di posisi yang sama dan jalankan inference ulang.
-        # Panggil callback hanya jika konfirmasi juga mendeteksi emergency > 0.
         if emergency > 0 and callable(self._emergency_callback):
-            # Buang buffer frame lama dengan 2-3x grab sebelum read konfirmasi
-            for _ in range(3):
-                try:
-                    cap.grab()
-                except Exception:
-                    pass
+            emg_details = []
+            for det in detections:
+                if det.get("cls") == CLASS_EMERGENCY:
+                    emg_details.append(
+                        f"{det.get('name', '?')} conf={det.get('conf', 0.0):.2f}"
+                    )
+            print(
+                f"[YOLO][EMERGENCY] Deteksi emergency @ pos={target} "
+                f"streams={streams} | classes={'; '.join(emg_details)} "
+                f"-> trigger callback",
+                flush=True,
+            )
             try:
-                ret2, frame2 = cap.read()
+                self._emergency_callback(streams)
             except Exception:
-                ret2, frame2 = False, None
-
-            confirmed_emergency = 0
-            confirmed_detections = []
-            if ret2 and frame2 is not None:
-                (m2, c2, t2, e2), det2 = inferFrameWithBoxes(frame2)
-                confirmed_emergency = e2
-                confirmed_detections = det2
-
-            if confirmed_emergency > 0:
-                # Log detail emergency terkonfirmasi: nama kelas mentah, confidence, stream
-                emg_details = []
-                for det in confirmed_detections:
-                    if det.get("cls") == CLASS_EMERGENCY:
-                        emg_details.append(
-                            f"{det.get('name', '?')} conf={det.get('conf', 0.0):.2f}"
-                        )
-                print(
-                    f"[YOLO][EMERGENCY] Konfirmasi emergency @ pos={target} "
-                    f"streams={streams} | detail={'; '.join(emg_details)}",
-                    flush=True,
-                )
-                try:
-                    self._emergency_callback(streams)
-                except Exception:
-                    pass
-            else:
-                print(
-                    f"[YOLO][EMERGENCY] Deteksi awal emergency @ pos={target} "
-                    f"tidak dikonfirmasi pada frame kedua (diabaikan)",
-                    flush=True,
-                )
+                pass
 
     def _camera_loop(self):
         try:

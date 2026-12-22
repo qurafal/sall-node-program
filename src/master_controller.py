@@ -290,6 +290,16 @@ class MasterController:
             }
         self.streams = new_streams
 
+    def _enabled_mask(self) -> int:
+        """Bitmask stream yang diizinkan menyala dari daftar active_streams (0..7)."""
+        mask = 0
+        for sid in self.active_streams:
+            try:
+                mask |= (1 << int(sid)) & 0xFF
+            except Exception:
+                continue
+        return mask & 0xFF
+
     def _send_heartbeat_keepalive(self):
         try:
             self._send(Command.CMD_HEARTBEAT, clear_rx=False)
@@ -884,9 +894,11 @@ class MasterController:
         y_sec = int(self.config.yellow_sec)
         r_sec_cfg = int(self.config.red_sec)
         fb = getattr(self.config, "fallback_sequence", [])
-        payload = encode_init(y_sec, r_sec_cfg, self.conflict_matrix, fb)
+        enabled_mask = self._enabled_mask()
+        payload = encode_init(y_sec, r_sec_cfg, self.conflict_matrix, fb, enabled_mask=enabled_mask)
         try:
             self._send(Command.CMD_INIT, payload)
+            print(f"[MASTER] CMD_INIT y={y_sec} r={r_sec_cfg} enabled_mask=0x{enabled_mask:02X}")
             status = self._wait_ack(Command.ACK_INIT_OK, timeout=5.0)
             if status != AckStatus.MATCHED:
                 print(f"[MASTER][ERR] INIT after RESYNC failed: {status.value}")
@@ -1061,8 +1073,9 @@ class MasterController:
                     y_sec = int(self.config.yellow_sec)
                     r_sec = int(self.config.red_sec)
                     fb = getattr(self.config, "fallback_sequence", [])
-                    payload = encode_init(y_sec, r_sec, self.conflict_matrix, fb)
-                    print(f"[MASTER][INIT] CMD_INIT payload={len(payload)} bytes (y={y_sec}, r={r_sec}, fallback_phases={len(fb) if isinstance(fb, list) else 0})")
+                    enabled_mask = self._enabled_mask()
+                    payload = encode_init(y_sec, r_sec, self.conflict_matrix, fb, enabled_mask=enabled_mask)
+                    print(f"[MASTER][INIT] CMD_INIT payload={len(payload)} bytes (y={y_sec}, r={r_sec}, enabled_mask=0x{enabled_mask:02X}, fallback_phases={len(fb) if isinstance(fb, list) else 0})")
                     try:
                         self._send(Command.CMD_INIT, payload)
                     except Exception as e:
@@ -1297,7 +1310,9 @@ class MasterController:
                             y_sec = int(self.config.yellow_sec)
                             r_sec_cfg = int(self.config.red_sec)
                             fb = getattr(self.config, "fallback_sequence", [])
-                            payload = encode_init(y_sec, r_sec_cfg, self.conflict_matrix, fb)
+                            enabled_mask = self._enabled_mask()
+                            payload = encode_init(y_sec, r_sec_cfg, self.conflict_matrix, fb, enabled_mask=enabled_mask)
+                            print(f"[MASTER][RECOVERY] CMD_INIT y={y_sec} r={r_sec_cfg} enabled_mask=0x{enabled_mask:02X}")
                             self._send(Command.CMD_INIT, payload)
                             status = self._wait_ack(Command.ACK_INIT_OK, timeout=5.0)
                             if status != AckStatus.MATCHED:

@@ -80,7 +80,9 @@ DIRECTIONS = ("N", "S", "E", "W")
 #   [2..9]   conflict_matrix  8 bytes, one bitmask per stream 0..7
 #                              bit 0 = S0, bit 1 = S1, ... bit 7 = S7  (1 << col)
 #                              diagonal self-conflict bits always cleared
-#   [10..]   fallback_sequence repeated (mask u8, duration_s u8) pairs
+#   [10]     enabled_mask     u8  bitmask of streams yang diizinkan menyala
+#                                 bit 0 = S0 ... bit 7 = S7 (1 << sid); default 0xFF (semua)
+#   [11..]   fallback_sequence repeated (mask u8, duration_s u8) pairs
 #
 # CMD_SET_STREAM payload layout:
 #   [0]      stream_id        u8  0..7
@@ -119,15 +121,17 @@ def pack_conflict_matrix(matrix) -> bytes:
     return bytes(packed)
 
 
-def encode_init(y_sec: int, r_sec: int, matrix, fallback_sequence=None) -> bytes:
+def encode_init(y_sec: int, r_sec: int, matrix, fallback_sequence=None, enabled_mask: int = 0xFF) -> bytes:
     """Build the CMD_INIT payload (header/len/cmd added by build_frame).
 
-    Layout: [y_sec][r_sec][matrix 8 bytes][fallback (mask,dur) pairs...]
+    Layout: [y_sec][r_sec][matrix 8 bytes][enabledMask u8][fallback (mask,dur) pairs...]
     ``fallback_sequence`` entries may use either ``{"mask", "duration_s"}`` or
     ``{"active_streams", "duration_s"}`` (mask derived from active_streams).
+    ``enabled_mask`` defaults to 0xFF (all streams enabled).
     """
     payload = bytearray([int(y_sec) & 0xFF, int(r_sec) & 0xFF])
     payload += pack_conflict_matrix(matrix)
+    payload.append(int(enabled_mask) & 0xFF)
     if isinstance(fallback_sequence, list):
         for phase in fallback_sequence:
             try:
