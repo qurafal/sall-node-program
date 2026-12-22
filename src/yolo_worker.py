@@ -20,7 +20,7 @@ ENABLE_CAMERA_YOLO = True
 CAMERA_INDEX = None
 SCAN_MODE = "NEXT_RED"  # "NEXT_RED" (1 jalur merah berikutnya) atau "ALL_RED"
 
-POS_TO_DIR = {0: "N", 1: "N", 2: "E", 3: "E", 4: "S", 5: "S", 6: "W", 7: "W"}
+POS_TO_DIR = {0: "N", 1: "NE", 2: "E", 3: "SE", 4: "S", 5: "SW", 6: "W", 7: "NW"}
 
 CLASS_MOTORCYCLE = 0
 CLASS_CAR = 1
@@ -236,6 +236,8 @@ class YoLoWorker:
         self._scan_lock = threading.Lock()
         self._pending_scan_targets: list[int] = []
         self._last_active_key = None
+        self._last_scanned_pos: int | None = None
+        self._pos_last_scan_ts: dict[int, float] = {}
         self._emergency_callback = None
 
     def start(self):
@@ -285,14 +287,25 @@ class YoLoWorker:
         if not red_positions:
             return
 
-        anchor = active_positions[0] if active_positions else positions[0]
-        ordered_red = sorted(red_positions, key=lambda p: (p - anchor) % 8)
-        targets = ordered_red if SCAN_MODE.upper() == "ALL_RED" else [ordered_red[0]]
-
         with self._scan_lock:
             if active_key == self._last_active_key:
                 return
             self._last_active_key = active_key
+            ref_pos = self._last_scanned_pos if self._last_scanned_pos in positions else (
+                active_positions[0] if active_positions else positions[0]
+            )
+            if SCAN_MODE.upper() == "ALL_RED":
+                ordered_red = sorted(red_positions, key=lambda p: (p - ref_pos) % 8)
+                targets = ordered_red
+            else:
+                # Pilih posisi merah yang paling lama belum di-scan agar seluruh posisi
+                # pada config["lanes"] (4, 6, 8, dst.) selalu kebagian scan; jika seri,
+                # ambil posisi terdekat berikutnya searah jarum jam (45 deg untuk 8 jalur).
+                ordered_red = sorted(
+                    red_positions,
+                    key=lambda p: (self._pos_last_scan_ts.get(p, 0.0), (p - ref_pos - 1) % 8),
+                )
+                targets = [ordered_red[0]]
             self._pending_scan_targets = list(targets)
             self._scan_event.set()
 
@@ -454,8 +467,17 @@ class YoLoWorker:
             self.config.reload_if_changed()
         except Exception:
             pass
+        lanes_info = getattr(self.config, "lanes_info", []) or []
+        positions = set(self._camera_positions(lanes_info))
+        valid_dirs = {POS_TO_DIR[p] for p in positions if p in POS_TO_DIR}
+        with self._snapshots_lock:
+            for k in list(self._camera_snapshots.keys()):
+                if k not in valid_dirs:
+                    del self._camera_snapshots[k]
         with self._scan_lock:
             self._last_active_key = None
+            self._last_scanned_pos = None
+            self._pos_last_scan_ts = {p: ts for p, ts in self._pos_last_scan_ts.items() if p in positions}
 
     def _legacy_loop(self):
         while not self._stop_event.wait(self.config.yolo_poll_interval_sec):
@@ -582,6 +604,9 @@ class YoLoWorker:
         }
 
         streams = self._streams_for_pos(lanes_info, target)
+        with self._scan_lock:
+            self._last_scanned_pos = int(target)
+            self._pos_last_scan_ts[int(target)] = time.time()
         with self._counts_lock:
             for sid in streams:
                 self._last_stream_counts[f"S{sid}"] = dict(counts_payload)

@@ -409,6 +409,7 @@ class ConfigManager:
         self._lanes_info = []
         self._normalized_fallback = []
         self._last_mtime = None
+        self._generation = 0
         self._lock = threading.RLock()
 
         try:
@@ -439,6 +440,11 @@ class ConfigManager:
     def is_valid(self) -> bool:
         with self._lock:
             return self._valid
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     @property
     def errors(self) -> list:
@@ -522,6 +528,7 @@ class ConfigManager:
             self._lanes_info = lanes_info
             self._normalized_fallback = normalized_fallback
             self._valid = True
+            self._generation += 1
         return True
 
     def reload_if_changed(self) -> bool:
@@ -590,6 +597,7 @@ class ConfigManager:
                 self._valid = True
                 self._errors = []
                 self._last_mtime = mtime
+                self._generation += 1
         return True, []
 
     def update_config(self, new_data: dict) -> tuple:

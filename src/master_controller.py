@@ -81,6 +81,8 @@ class MasterController:
         # hot-reload
         self._pending_config_reload = False
         self._reload_lock = threading.Lock()
+        self._config_generation = getattr(config_mgr, "generation", 0)
+        self._last_config_check = 0.0
         try:
             self.re_evaluate_interval_sec = float(config_mgr.re_evaluate_interval_sec)
         except Exception:
@@ -291,6 +293,8 @@ class MasterController:
 
         self._refresh_runtime_from_config()
         self._refresh_streams_from_config()
+        self.load_cloud_config()
+        self._config_generation = getattr(self.config, "generation", self._config_generation)
         self._reset_phase_state()
         self._lookahead_computed = False
         if self.yolo_worker is not None and hasattr(self.yolo_worker, "refresh_config"):
@@ -843,6 +847,19 @@ class MasterController:
                     continue
 
                 now = time.time()
+
+                # Detect direct edits/uploads to data/config.json (e.g., scp/nano) as well as API reloads
+                if now - self._last_config_check >= 1.0:
+                    self._last_config_check = now
+                    try:
+                        if hasattr(self.config, "reload_if_changed"):
+                            self.config.reload_if_changed()
+                    except Exception:
+                        pass
+                    if getattr(self.config, "generation", self._config_generation) != self._config_generation:
+                        print("[MASTER][RELOAD] Perubahan data/config.json terdeteksi di disk")
+                        self._perform_config_reload()
+                        continue
 
                 # Process mode change requests
                 with self._lock:
