@@ -209,7 +209,7 @@ def _encode_jpeg_b64(frame, max_width: int = 640, quality: int = 75) -> tuple[st
     return base64.b64encode(buf.tobytes()).decode("ascii"), w, h
 
 
-CAM_CMD_TIMEOUT_SEC = 3.0
+CAM_CMD_TIMEOUT_SEC = 7.0
 CAM_HOME_TIMEOUT_SEC = 5.0
 CAM_REHOME_RETRIES = 2
 CAM_COOLDOWN_SEC = 0.4
@@ -242,7 +242,7 @@ class YoLoWorker:
         self._cam_current_pos = None
         self._cam_error = None
         self._is_homed = False
-        self._goto_fail_count = 0
+        self._consecutive_goto_timeouts = 0
         self._cap = None
         self._cam_attached_serial = None
 
@@ -547,26 +547,26 @@ class YoLoWorker:
         self._cam_error = None
         self._cam_current_pos = None
         if not self._send_cam(Command.CMD_CAM_GOTO, bytes([target & 0xFF])):
-            self._goto_fail_count += 1
+            self._consecutive_goto_timeouts += 1
             print(f"[YOLO][CAM][WARN] gagal mengirim CMD_CAM_GOTO target={target} "
-                  f"(fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})", flush=True)
-            if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
+                  f"(timeout={self._consecutive_goto_timeouts}/{CAM_GOTO_MAX_FAILS})", flush=True)
+            if self._consecutive_goto_timeouts >= CAM_GOTO_MAX_FAILS and self._cam_error != "BUSY":
                 self._maybe_rehome(target)
             return False
 
         got = self._wait_cam(CAM_CMD_TIMEOUT_SEC)
         if not got:
-            self._goto_fail_count += 1
+            self._consecutive_goto_timeouts += 1
             print(f"[YOLO][CAM][WARN] timeout GOTO target={target}; tetap capture langsung "
-                  f"(fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})", flush=True)
-            if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
+                  f"(timeout={self._consecutive_goto_timeouts}/{CAM_GOTO_MAX_FAILS})", flush=True)
+            if self._consecutive_goto_timeouts >= CAM_GOTO_MAX_FAILS and self._cam_error != "BUSY":
                 self._maybe_rehome(target)
             return False
 
         if self._cam_error is not None:
             if self._cam_error == "NOT_HOMED":
                 self._is_homed = False
-                self._goto_fail_count = 0
+                self._consecutive_goto_timeouts = 0
                 if self._perform_home():
                     self._cam_event.clear()
                     self._cam_error = None
@@ -576,37 +576,30 @@ class YoLoWorker:
                     got = self._wait_cam(CAM_CMD_TIMEOUT_SEC)
                     if got and self._cam_error is None and self._cam_current_pos == target:
                         self._is_homed = True
-                        self._goto_fail_count = 0
+                        self._consecutive_goto_timeouts = 0
                         return True
             else:
-                # BUSY / STALL / dst.: jangan segera re-home. Catat gagal dan
-                # biarkan _maybe_rehome memutuskan pada pemanggilan berikutnya.
-                self._goto_fail_count += 1
-                print(f"[YOLO][CAM][WARN] error kamera {self._cam_error} pada GOTO "
-                      f"target={target} (fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})",
+                # BUSY / STALL / dst.: jangan segera re-home.
+                print(f"[YOLO][CAM][WARN] error kamera {self._cam_error} pada GOTO target={target}",
                       flush=True)
-                if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
-                    self._maybe_rehome(target)
             return False
 
         if self._cam_current_pos == target:
             self._is_homed = True
-            self._goto_fail_count = 0
+            self._consecutive_goto_timeouts = 0
             return True
-        # Posisi tidak cocok tapi ACK diterima: jangan reset _is_homed sepenuhnya,
-        # hanya catat gagal.
-        self._goto_fail_count += 1
-        print(f"[YOLO][CAM][WARN] GOTO target={target} selesai di pos="
-              f"{self._cam_current_pos} (harus {target}) "
-              f"(fail={self._goto_fail_count}/{CAM_GOTO_MAX_FAILS})", flush=True)
-        if self._goto_fail_count >= CAM_GOTO_MAX_FAILS:
-            self._maybe_rehome(target)
+
+        # ACK diterima tapi posisi mismatch (kemungkinan ACK telat dari posisi
+        # sebelumnya). Jangan reset _is_homed dan jangan trigger re-home;
+        # cukup log peringatan dan capture langsung pada posisi saat ini.
+        print(f"[YOLO][CAM][WARN] pos mismatch target={target} got={self._cam_current_pos} expected={target}",
+              flush=True)
         return False
 
     def _maybe_rehome(self, target: int):
-        """Re-home hanya jika motor tidak BUSY dan gagal berturut-turut >= limit.
+        """Re-home hanya jika motor tidak BUSY dan timeout berturut-turut >= limit.
 
-        Dipanggil setelah sekumpulan GOTO gagal agar tidak memicu homing
+        Dipanggil setelah sekumpulan GOTO timeout agar tidak memicu homing
         berulang hanya karena 1x timeout ACK (mis. selama Clearance 6s).
         """
         if self._cam_error == "BUSY":
@@ -614,8 +607,8 @@ class YoLoWorker:
                   flush=True)
             return
         self._is_homed = False
-        self._goto_fail_count = 0
-        print(f"[YOLO][CAM] memulai re-home setelah {CAM_GOTO_MAX_FAILS} GOTO gagal "
+        self._consecutive_goto_timeouts = 0
+        print(f"[YOLO][CAM] memulai re-home setelah {CAM_GOTO_MAX_FAILS} GOTO timeout "
               f"berturut-turut (target={target})", flush=True)
         self._perform_home()
 
@@ -761,10 +754,11 @@ class YoLoWorker:
 
         _load_model()
 
-        print("[YOLO][CAM] mode round-robin scan aktif", flush=True)
+        print("[YOLO][CAM] mode ping-pong scan aktif", flush=True)
         self._perform_home()
 
         scan_idx = 0
+        scan_dir = 1  # 1 = maju, -1 = mundur (ping-pong)
         try:
             while not self._stop_event.is_set():
                 # Ambil posisi terbaru dari config setiap iterasi (aman untuk hot-reload)
@@ -776,10 +770,9 @@ class YoLoWorker:
                     self._dummy_loop()
                     return
 
-                if scan_idx >= len(positions):
-                    scan_idx = 0
-                target = positions[scan_idx]
-                scan_idx = (scan_idx + 1) % len(positions)
+                target, scan_idx, scan_dir = self._next_scan_target(
+                    positions, scan_idx, scan_dir
+                )
 
                 if not ENABLE_CAMERA_YOLO:
                     return
@@ -792,6 +785,31 @@ class YoLoWorker:
                     break
         finally:
             self._release_cap()
+
+    def _next_scan_target(self, positions: list[int], scan_idx: int, scan_dir: int):
+        """Hitung target ping-pong berikutnya dan state yang diperbarui.
+
+        Pola: 1 -> 3 -> 5 -> 7 -> 5 -> 3 -> 1 (tidak melintasi >360 derajat).
+        Aman terhadap hot-reload: jika scan_idx keluar batas, reset ke awal.
+        Jika hanya ada <= 1 posisi, tetap di posisi tersebut.
+        """
+        n = len(positions)
+        if n <= 1:
+            return positions[0], 0, 1
+        if scan_idx < 0 or scan_idx >= n:
+            scan_idx = 0
+            scan_dir = 1
+        # Target sekarang = posisi di scan_idx (jangan melompat ke index berikutnya
+        # di pemanggilan pertama), lalu maju/mundur (ping-pong).
+        target = positions[scan_idx]
+        next_idx = scan_idx + scan_dir
+        if next_idx >= n:
+            next_idx = n - 2
+            scan_dir = -1
+        elif next_idx < 0:
+            next_idx = 1
+            scan_dir = 1
+        return target, next_idx, scan_dir
 
     def _recover_cam_error(self, err_name: str, target: int):
         if err_name == "BUSY":

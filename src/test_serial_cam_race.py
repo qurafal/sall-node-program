@@ -172,7 +172,7 @@ def test_goto_timeout_does_not_reset_homed():
 
     assert result is False, "GOTO harus gagal (tidak ada ACK)"
     assert yolo._is_homed is True, "_is_homed harus tetap True setelah 1x timeout GOTO"
-    assert yolo._goto_fail_count == 1, f"fail count harus 1, dapat {yolo._goto_fail_count}"
+    assert yolo._consecutive_goto_timeouts == 1, f"fail count harus 1, dapat {yolo._consecutive_goto_timeouts}"
     print("PASS[T2]: 1x timeout GOTO tidak reset _is_homed; fail count = 1")
 
 
@@ -250,7 +250,7 @@ def test_busy_error_no_immediate_rehome():
 
     assert result is False, "GOTO harus gagal karena error BUSY"
     assert yolo._is_homed is True, "_is_homed harus tetap True pada error BUSY (tidak re-home)"
-    assert yolo._goto_fail_count == 1, f"fail count harus 1, dapat {yolo._goto_fail_count}"
+    assert yolo._consecutive_goto_timeouts == 0, f"timeout counter harus 0 pada BUSY, dapat {yolo._consecutive_goto_timeouts}"
     print("PASS[T5]: Error BUSY tidak trigger re-home segera; _is_homed tetap True")
 
 
@@ -293,6 +293,71 @@ def test_read_frames_thread_safe_no_lost_frames():
     print(f"PASS[T6]: read_frames aman 4 thread; semua {len(drained)} frame kamera di-routing")
 
 
+# ---------------------------------------------------------------------------
+# Tes 7: Pola ping-pong scan 1->3->5->7->5->3->1 (tidak >360 derajat)
+# ---------------------------------------------------------------------------
+def test_camera_pingpong_pattern():
+    yolo = YoLoWorker(make_config(), preview=False)
+    positions = [1, 3, 5, 7]  # 4 posisi
+    scan_idx, scan_dir = 0, 1
+    sequence = []
+    for _ in range(8):
+        target, scan_idx, scan_dir = yolo._next_scan_target(positions, scan_idx, scan_dir)
+        sequence.append(target)
+    # Uji pola: harus 1,3,5,7,5,3,1,3 (melacak ping-pong, tidak melintasi ujung)
+    assert sequence == [1, 3, 5, 7, 5, 3, 1, 3], f"pola ping-pong salah: {sequence}"
+    print(f"PASS[T7]: pola ping-pong benar = {sequence}")
+
+
+# ---------------------------------------------------------------------------
+# Tes 8: Pos mismatch (ACK telat) tidak reset _is_homed dan tidak re-home
+# ---------------------------------------------------------------------------
+def test_pos_mismatch_no_rehome():
+    """ACK dengan pos != target (mis. ACK telat dari posisi sebelumnya) hanya
+    log peringatan; _is_homed tetap True dan tidak ada re-home."""
+    sh, fs = make_serial_handler()
+    yolo = YoLoWorker(make_config(), preview=False)
+    yolo.attach_serial(sh)
+
+    yolo._is_homed = True
+
+    sh.send_frame(Command.CMD_CAM_GOTO, bytes([5]))
+    # Inject ACK_CAM_DONE dengan pos yang salah (mismatch)
+    fs.inject(build_cam_frame(Command.ACK_CAM_DONE, 3))
+
+    result = yolo._goto_target(5)
+
+    assert result is False, "GOTO harus False pada mismatch pos"
+    assert yolo._is_homed is True, "_is_homed harus tetap True pada mismatch"
+    assert yolo._consecutive_goto_timeouts == 0, f"counter timeout harus 0, dapat {yolo._consecutive_goto_timeouts}"
+    print("PASS[T8]: pos mismatch tidak reset _is_homed, tidak re-home, counter=0")
+
+
+# ---------------------------------------------------------------------------
+# Tes 9: NOT_HOMED eksplisit memicu re-home segera
+# ---------------------------------------------------------------------------
+def test_not_homed_explicit_rehome():
+    """Error NOT_HOMED dari ESP32 memicu re-home segera (bukan tunggu 3x)."""
+    sh, fs = make_serial_handler()
+    yolo = YoLoWorker(make_config(), preview=False)
+    yolo.attach_serial(sh)
+
+    yolo._is_homed = True
+
+    sh.send_frame(Command.CMD_CAM_GOTO, bytes([3]))
+    # Inject ACK_CAM_ERROR dengan kode NOT_HOMED (0x01)
+    fs.inject(build_cam_frame(Command.ACK_CAM_ERROR, 0x01))
+
+    result = yolo._goto_target(3)
+
+    # _perform_home akan timeout karena FakeSerial tidak balas homing, jadi
+    # _is_homed seharusnya tetap False (homing gagal) tapi re-home SUDAH dimulai.
+    assert result is False
+    assert yolo._is_homed is False, "_is_homed harus False setelah NOT_HOMED"
+    assert yolo._consecutive_goto_timeouts == 0, "counter reset saat NOT_HOMED"
+    print("PASS[T9]: NOT_HOMED eksplisit memicu re-home; _is_homed=False, counter=0")
+
+
 if __name__ == "__main__":
     test_reader_thread_routes_ack_without_master_drain()
     test_goto_timeout_does_not_reset_homed()
@@ -300,4 +365,7 @@ if __name__ == "__main__":
     test_late_ack_grace_period_no_rehome()
     test_busy_error_no_immediate_rehome()
     test_read_frames_thread_safe_no_lost_frames()
+    test_camera_pingpong_pattern()
+    test_pos_mismatch_no_rehome()
+    test_not_homed_explicit_rehome()
     print("\nSemua simulasi selesai.")
